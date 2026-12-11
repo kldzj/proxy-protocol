@@ -1,33 +1,52 @@
 import net from 'net';
 import { expect } from 'chai';
 import * as proxyProtocol from 'proxy-protocol-js';
-import tUtil from './utils';
+import tUtil, { closedOrReset } from './utils';
+import { ipv6Bytes } from './helpers';
 import { ProxyHeaders } from '../src';
 
 for (const serverType of ['net', 'http', 'https']) {
-  console.log('Testing', serverType);
   try {
     for (const protocolVersion of [1, 2] as const) {
       const proxyProtocolEncode = (headers: ProxyHeaders): string | Uint8Array => {
+        const ipv6 = net.isIPv6(headers.remoteAddress);
         if (protocolVersion === 1) {
           return new proxyProtocol.V1ProxyProtocol(
-            proxyProtocol.INETProtocol.TCP4,
+            ipv6 ? proxyProtocol.INETProtocol.TCP6 : proxyProtocol.INETProtocol.TCP4,
             new proxyProtocol.Peer(headers.remoteAddress, headers.remotePort),
             new proxyProtocol.Peer(headers.localAddress, headers.localPort)
           ).build();
         } else {
           return new proxyProtocol.V2ProxyProtocol(
-            proxyProtocol.Command.LOCAL,
-            proxyProtocol.TransportProtocol.DGRAM,
-            new proxyProtocol.IPv4ProxyAddress(
-              proxyProtocol.IPv4Address.createFrom(headers.remoteAddress.split('.').map((p) => parseInt(p))),
-              headers.remotePort,
-              proxyProtocol.IPv4Address.createFrom(headers.localAddress.split('.').map((p) => parseInt(p))),
-              headers.localPort
-            )
+            proxyProtocol.Command.PROXY,
+            proxyProtocol.TransportProtocol.STREAM,
+            ipv6
+              ? new proxyProtocol.IPv6ProxyAddress(
+                  proxyProtocol.IPv6Address.createFrom([...ipv6Bytes(headers.remoteAddress)] as any),
+                  headers.remotePort,
+                  proxyProtocol.IPv6Address.createFrom([...ipv6Bytes(headers.localAddress)] as any),
+                  headers.localPort
+                )
+              : new proxyProtocol.IPv4ProxyAddress(
+                  proxyProtocol.IPv4Address.createFrom(headers.remoteAddress.split('.').map((p) => parseInt(p)) as any),
+                  headers.remotePort,
+                  proxyProtocol.IPv4Address.createFrom(headers.localAddress.split('.').map((p) => parseInt(p)) as any),
+                  headers.localPort
+                )
           ).build();
         }
       };
+
+      // The header for these addresses, and the socket properties to expect from it.
+      const proxiedBy = (headers: ProxyHeaders) => ({
+        header: proxyProtocolEncode(headers),
+        expected: {
+          clientAddress: headers.remoteAddress,
+          clientPort: headers.remotePort,
+          proxyAddress: headers.localAddress,
+          proxyPort: headers.localPort,
+        },
+      });
 
       describe(`PROXY Protocol v${protocolVersion} server: ${serverType}`, function () {
         const server = tUtil.createServer(serverType, { strict: true });
@@ -36,36 +55,39 @@ for (const serverType of ['net', 'http', 'https']) {
         });
 
         it('Check with another socket parameters', function () {
-          return tUtil.fakeConnect(server, {
-            headers: proxyProtocolEncode({
+          return tUtil.fakeConnect(
+            server,
+            proxiedBy({
               localAddress: '192.168.0.1',
               localPort: 3350,
               remoteAddress: '192.168.0.254',
               remotePort: 443,
-            }),
-          });
+            })
+          );
         });
 
         it(`Check with another socket parameters as a string in v${protocolVersion} format`, function () {
-          return tUtil.fakeConnect(server, {
-            header: proxyProtocolEncode({
+          return tUtil.fakeConnect(
+            server,
+            proxiedBy({
               remoteAddress: '192.168.0.254',
               localAddress: '192.168.0.1',
               localPort: 443,
               remotePort: 3350,
-            }),
-          });
+            })
+          );
         });
 
         it('Check with IPv6 IP', function () {
-          return tUtil.fakeConnect(server, {
-            headers: proxyProtocolEncode({
+          return tUtil.fakeConnect(
+            server,
+            proxiedBy({
               localAddress: 'fe80::a00:27ff:fe9f:4016',
               localPort: 3350,
               remoteAddress: 'fe80::a089:a3ff:fe15:e992',
               remotePort: 443,
-            }),
-          });
+            })
+          );
         });
 
         describe('Should detect a malformed PROXY headers', function () {
@@ -118,7 +140,7 @@ for (const serverType of ['net', 'http', 'https']) {
             server.once('listening', function () {
               const client = new net.Socket();
 
-              client.on('end', cb);
+              closedOrReset(client).then(() => cb(), cb);
 
               client.once('connect', function () {
                 // Send header and body
@@ -140,7 +162,7 @@ for (const serverType of ['net', 'http', 'https']) {
               server.once('listening', function () {
                 const client = new net.Socket();
 
-                client.on('end', done);
+                closedOrReset(client).then(() => done(), done);
 
                 client.once('connect', function () {
                   client.write('GET /');

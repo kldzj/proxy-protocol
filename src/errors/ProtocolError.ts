@@ -3,5 +3,6 @@ export default class ProtocolError extends Error {
 
   constructor(msg: string) {
     super(msg);
+    this.name = 'ProtocolError';
   }
 }

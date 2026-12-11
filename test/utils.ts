@@ -1,8 +1,10 @@
 import fs from 'fs';
-import { Socket } from 'net';
+import path from 'path';
+import { AddressInfo, Socket } from 'net';
 import { expect } from 'chai';
 import * as proxyProtocol from 'proxy-protocol-js';
 import ProxyWrap, { ProxyOptions } from '../src';
+import { resetCodes } from './helpers';
 
 function isSecureProtocol(protocol: string) {
   return protocol === 'https' || protocol == 'spdy' || protocol == 'http2';
@@ -16,9 +18,21 @@ const protocols: Record<string, any> = {
 };
 
 const secureOptions = {
-  key: fs.readFileSync('test/fixtures/key.pem'),
-  cert: fs.readFileSync('test/fixtures/cert.pem'),
+  key: fs.readFileSync(path.join(__dirname, 'fixtures', 'key.pem')),
+  cert: fs.readFileSync(path.join(__dirname, 'fixtures', 'cert.pem')),
 };
+
+// Resolves when the peer has closed the connection. Linux reports a server-side close as a clean end, while Windows
+// and macOS can report a reset instead; both mean the connection was closed.
+export function closedOrReset(client: Socket): Promise<'end' | 'reset'> {
+  return new Promise((resolve, reject) => {
+    client.once('end', () => resolve('end'));
+    client.once('error', (err: NodeJS.ErrnoException) => {
+      if (resetCodes.includes(err.code as string)) resolve('reset');
+      else reject(err);
+    });
+  });
+}
 
 const defaults = {
   fakeConnect: {
@@ -39,16 +53,17 @@ export default {
     const pc = protocols[p];
     const proxy = ProxyWrap(pc, options);
     const server = proxy.createServer(isSecureProtocol(p) ? secureOptions : {});
-    const port = Math.floor(Math.random() * 5000 + 20000); // To be sure that the port is not beeing used on test side
     const host = '127.0.0.1';
 
     server._protocol = p;
     server._protocolConstructor = pc;
     server.host = host;
-    server.port = port;
 
-    // Start server on localhost/random-port
-    server.listen(port, host);
+    // Start server on a free port that the system picks; this listener runs before any a test adds.
+    server.once('listening', () => {
+      server.port = (server.address() as AddressInfo).port;
+    });
+    server.listen(0, host);
 
     // Returns server
     return server;
@@ -66,8 +81,8 @@ export default {
     if (!options.header) {
       header = Buffer.from(
         new proxyProtocol.V2ProxyProtocol(
-          proxyProtocol.Command.LOCAL,
-          proxyProtocol.TransportProtocol.DGRAM,
+          proxyProtocol.Command.PROXY,
+          proxyProtocol.TransportProtocol.STREAM,
           new proxyProtocol.IPv4ProxyAddress(
             proxyProtocol.IPv4Address.createFrom(options.clientAddress.split('.').map((p: string) => parseInt(p))),
             options.clientPort,
@@ -80,7 +95,8 @@ export default {
       header = Buffer.from(options.header);
     }
 
-    const body = Buffer.from(['GET /something/cool HTTP/1.1', 'Host: www.stratum.to'].join('\n'));
+    // CRLF line endings, which Node.js 22 and later require
+    const body = Buffer.from('GET /something/cool HTTP/1.1\r\nHost: example.com\r\n\r\n');
 
     return new Promise<void>(function (fulfill, reject) {
       if (typeof server.listening == 'boolean') {
@@ -94,17 +110,16 @@ export default {
         fulfill();
       }
     }).then(function () {
-      return new Promise(function (fulfill, reject) {
+      // A rejected header closes the connection and is reported on the server.
+      let onRejected: (err: Error) => void = () => undefined;
+      const connected = new Promise(function (fulfill, reject) {
         const client = new protocols.net.Socket(),
           host = server.host,
           port = server.port;
         const value = [undefined, client];
 
-        server.once('connection', function (socket: Socket) {
-          socket.on('error', function (err: Error) {
-            reject(err);
-          });
-        });
+        onRejected = reject;
+        server.on('proxyProtocolError', onRejected);
 
         server.once('proxiedConnection', function (socket: Socket) {
           value[0] = socket;
@@ -113,15 +128,17 @@ export default {
             reject(err);
           });
 
-          if (options.testAttributes && !options.header) {
+          // the addresses to expect: those of the default header, or options.expected for a header of the test's own
+          const expected = options.header ? options.expected : options;
+          if (options.testAttributes && expected) {
             try {
-              expect((socket as any).clientAddress).to.be.equal(options.clientAddress, 'Client address does not match');
-              expect((socket as any).proxyAddress).to.be.equal(options.proxyAddress, 'Proxy address does not match');
-              expect((socket as any).clientPort).to.be.equal(options.clientPort, 'Client port does not match');
-              expect((socket as any).proxyPort).to.be.equal(options.proxyPort, 'Proxy port does not match');
+              expect((socket as any).clientAddress).to.be.equal(expected.clientAddress, 'Client address does not match');
+              expect((socket as any).proxyAddress).to.be.equal(expected.proxyAddress, 'Proxy address does not match');
+              expect((socket as any).clientPort).to.be.equal(expected.clientPort, 'Client port does not match');
+              expect((socket as any).proxyPort).to.be.equal(expected.proxyPort, 'Proxy port does not match');
               if (server.proxyOptions.overrideRemote) {
-                expect(socket.remoteAddress).to.be.equal(options.clientAddress, 'Remote address does not match');
-                expect(socket.remotePort).to.be.equal(options.clientPort, 'Remote port does not match');
+                expect(socket.remoteAddress).to.be.equal(expected.clientAddress, 'Remote address does not match');
+                expect(socket.remotePort).to.be.equal(expected.clientPort, 'Remote port does not match');
               }
             } catch (err) {
               reject(err);
@@ -141,13 +158,14 @@ export default {
         });
 
         if (options.autoCloseSocket) {
-          client.once('end', function () {
-            fulfill(value);
-          });
+          closedOrReset(client).then(() => fulfill(value), reject);
         }
 
         client.connect(port, host);
       });
+      const stopListening = () => server.off('proxyProtocolError', onRejected);
+      connected.then(stopListening, stopListening);
+      return connected;
     });
   },
 };

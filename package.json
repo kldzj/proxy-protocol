@@ -1,6 +1,6 @@
 {
   "name": "@kldzj/proxy-protocol",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "main": "dist/index.js",
   "files": [
     "dist/*"
@@ -11,7 +11,7 @@
   "scripts": {
     "prebuild": "rimraf dist",
     "build": "tsc",
-    "test": "env TS_NODE_COMPILER_OPTIONS='{\"module\": \"commonjs\" }' nyc mocha -r ts-node/register --globals setImmediate,clearImmediate --check-leaks --colors -t 3000 --exit --reporter spec $(find test/* -name '*.test.ts')",
+    "test": "nyc mocha",
     "prepublishOnly": "yarn test && yarn build"
   },
   "devDependencies": {
