@@ -1,0 +1,115 @@
+# Real proxies in front of test/proxies/app.cjs, for scripts/verify-proxies.sh. Nothing is published to the host: the
+# client runs curl inside the network. haproxy.cfg, nginx.conf, traefik-dynamic.yml and the app's FROM use the fixed
+# addresses below. CERTS is the directory of certificates the script generates. About 0.8 GB of memory in all.
+#
+# Images, pinned by version:
+#   node 24.22.2-alpine          the app and the hand-built headers, on an LTS line
+#   haproxy 3.4.9-alpine3.25     the current LTS
+#   nginx-unprivileged 1.31.11   the stream module's `proxy_protocol v2` needs 1.31.4 or later
+#   traefik v3.8.2               the current release, with proxyProtocol on TCP serversTransports
+#   curl 8.11.1                  --resolve with bracketed IPv6 and the %{json} write-out
+name: proxy-protocol-verify
+
+x-node: &node
+  image: node:24.22.2-alpine
+  user: node
+  init: true
+  mem_limit: 192m
+  memswap_limit: 192m
+
+services:
+  app:
+    <<: *node
+    command: ["node", "/pp/test/proxies/app.cjs"]
+    environment:
+      FROM: 10.231.40.21,10.231.40.22,10.231.40.23,10.231.40.24,fd6e:7a5c:1b2d:40::21,fd6e:7a5c:1b2d:40::22,fd6e:7a5c:1b2d:40::23,fd6e:7a5c:1b2d:40::24
+    volumes:
+      # loaded by the package's own name, through its exports
+      - ../../package.json:/pp/package.json:ro
+      - ../../dist:/pp/dist:ro
+      - .:/pp/test/proxies:ro
+    networks:
+      pp:
+        ipv4_address: 10.231.40.10
+        ipv6_address: fd6e:7a5c:1b2d:40::10
+
+  # Sends hand-built headers from an address in FROM, so a broken CRC is rejected for its checksum.
+  forger:
+    <<: *node
+    command: ["sleep", "86400"]
+    volumes:
+      - .:/pp/test/proxies:ro
+    networks:
+      pp:
+        ipv4_address: 10.231.40.24
+        ipv6_address: fd6e:7a5c:1b2d:40::24
+
+  haproxy:
+    image: haproxy:3.4.9-alpine3.25
+    mem_limit: 128m
+    memswap_limit: 128m
+    depends_on: [app]
+    volumes:
+      - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      - ${CERTS:?}:/certs:ro
+    networks:
+      pp:
+        ipv4_address: 10.231.40.21
+        ipv6_address: fd6e:7a5c:1b2d:40::21
+
+  nginx:
+    image: nginx/nginx-unprivileged:1.31.11-alpine3.24
+    # skips the image's entrypoint scripts, which edit a config this one doesn't include
+    entrypoint: ["nginx", "-g", "daemon off;"]
+    mem_limit: 64m
+    memswap_limit: 64m
+    depends_on: [app]
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ${CERTS:?}:/certs:ro
+    networks:
+      pp:
+        ipv4_address: 10.231.40.22
+        ipv6_address: fd6e:7a5c:1b2d:40::22
+
+  traefik:
+    image: traefik:v3.8.2
+    command:
+      - --global.checkNewVersion=false
+      - --global.sendAnonymousUsage=false
+      # TCP routers have no access log; the debug log has a line per connection with the client's address.
+      - --log.level=DEBUG
+      - --log.format=json
+      - --entryPoints.v1.address=:8021
+      - --entryPoints.v2.address=:8022
+      - --providers.file.filename=/etc/traefik/dynamic.yml
+    mem_limit: 192m
+    memswap_limit: 192m
+    depends_on: [app]
+    volumes:
+      - ./traefik-dynamic.yml:/etc/traefik/dynamic.yml:ro
+    networks:
+      pp:
+        ipv4_address: 10.231.40.23
+        ipv6_address: fd6e:7a5c:1b2d:40::23
+
+  client:
+    image: curlimages/curl:8.11.1
+    entrypoint: ["sleep", "86400"]
+    init: true
+    mem_limit: 64m
+    memswap_limit: 64m
+    volumes:
+      - ${CERTS:?}:/certs:ro
+    networks:
+      pp:
+        ipv4_address: 10.231.40.100
+        ipv6_address: fd6e:7a5c:1b2d:40::100
+
+networks:
+  pp:
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: 10.231.40.0/24
+        - subnet: fd6e:7a5c:1b2d:40::/64

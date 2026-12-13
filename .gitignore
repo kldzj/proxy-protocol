@@ -1,4 +1,4 @@
 node_modules/
-.nyc_output/
 dist/
-yarn-error.log
+build/
+*.log

@@ -1,40 +1,48 @@
-import http from 'http';
-import { expect } from 'chai';
-import ProxyWrap, * as pkg from '../src';
-import { exchange, listen, v1Proxied, client } from './helpers';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { runNode } from './helpers';
 
-describe('exports', function () {
-  it('has proxy as a named export, the same function as the default export', function () {
-    expect(pkg.proxy).to.be.a('function');
-    expect(pkg.proxy).to.equal(ProxyWrap);
-  });
+// These tests load the built package by its own name, so they need `pnpm build` first (the CI order).
 
-  it("serves the README's example through require(...).proxy(http)", async function () {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const proxiedHttp = require('../src').proxy(http, { strict: true, overrideRemote: true });
-    const server = proxiedHttp.createServer((req: http.IncomingMessage, res: http.ServerResponse) => {
-      res.setHeader('connection', 'close');
-      res.end(`IP = ${req.socket.remoteAddress}:${req.socket.remotePort}`);
-    });
-    try {
-      const port = await listen(server);
-      const reply = await exchange(port, [v1Proxied + 'GET / HTTP/1.1\r\nHost: example.com\r\n\r\n']);
-      expect(reply.data).to.match(new RegExp(`\r\n\r\nIP = ${client.address}:${client.port}$`));
-    } finally {
-      server.close();
-    }
-  });
+test('exports exactly the public API', () => {
+  const api = require('@kldzj/proxy-protocol') as Record<string, unknown>;
+  assert.deepEqual(Object.keys(api).sort(), ['ProtocolError', 'attach', 'default', 'proxy', 'proxyHeader']);
+  assert.equal(api.default, api.proxy);
+  for (const name of ['attach', 'proxy', 'proxyHeader', 'ProtocolError']) assert.equal(typeof api[name], 'function', name);
+});
 
-  it('has ProtocolError and defaults as named exports', function () {
-    expect(pkg.ProtocolError).to.be.a('function');
-    expect(new pkg.ProtocolError('x')).to.be.an.instanceOf(Error);
-    expect(pkg.defaults).to.be.an('object');
-  });
+test('ESM import works', async () => {
+  const result = await runNode(`
+    const src = "import proxyDefault, { attach, proxy, proxyHeader, ProtocolError } from '@kldzj/proxy-protocol';" +
+      "console.log(JSON.stringify([typeof attach, typeof proxy, typeof proxyHeader, typeof ProtocolError, proxyDefault.proxy === proxy, new ProtocolError('missing', 'x').code]));";
+    require('node:child_process').execFileSync(process.execPath, ['--input-type=module', '-e', src], { stdio: 'inherit' });
+  `);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stderr, '');
+  assert.equal(result.stdout.trim(), '["function","function","function","function",true,"missing"]');
+});
 
-  it('names ProtocolError in its name, message and stack', function () {
-    const error = new pkg.ProtocolError('PROXY header too long');
-    expect(error.name).to.equal('ProtocolError');
-    expect(String(error)).to.equal('ProtocolError: PROXY header too long');
-    expect((error.stack as string).split('\n')[0]).to.equal('ProtocolError: PROXY header too long');
-  });
+test('socket-properties, a module for its types, loads with require and import and exports nothing', async () => {
+  assert.deepEqual(Object.keys(require('@kldzj/proxy-protocol/socket-properties') as object), []);
+  const result = await runNode(`
+    const src = "const ns = await import('@kldzj/proxy-protocol/socket-properties'); console.log(JSON.stringify(Object.keys(ns.default)));";
+    require('node:child_process').execFileSync(process.execPath, ['--input-type=module', '-e', src], { stdio: 'inherit' });
+  `);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stderr, '');
+  assert.equal(result.stdout.trim(), '[]');
+});
+
+test('deep imports are blocked', () => {
+  for (const deep of ['@kldzj/proxy-protocol/dist/attach', '@kldzj/proxy-protocol/dist/index.js', '@kldzj/proxy-protocol/src/attach']) {
+    assert.throws(() => require(deep), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' }, deep);
+  }
+});
+
+test('no runtime dependencies', () => {
+  const pkg = JSON.parse(readFileSync(join(__dirname, '../../package.json'), 'utf8')) as Record<string, unknown>;
+  assert.equal(pkg.dependencies, undefined);
+  assert.equal(pkg.peerDependencies, undefined);
 });

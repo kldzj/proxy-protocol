@@ -32,6 +32,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Setup pnpm
+        uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
+        with:
+          install: false
       - name: Setup Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -112,9 +116,9 @@ jobs:
             .catch((error) => fail(`Could not choose the npm tag for ${name} (${error.message}).`));
           EOF
       - name: Install
-        run: yarn install --frozen-lockfile --ignore-scripts # no dependency needs its install scripts
+        run: pnpm install --frozen-lockfile --ignore-scripts # no dependency needs its install scripts
       - name: Build
-        run: yarn build
+        run: pnpm build
       - name: Pack
         id: pack
         run: |
@@ -122,9 +126,11 @@ jobs:
           npm pack --ignore-scripts --json --pack-destination "$RUNNER_TEMP/release" > "$RUNNER_TEMP/pack.json"
           tarball=$(node -p "require(process.env.RUNNER_TEMP + '/pack.json')[0].filename")
           sha256=$(sha256sum "$RUNNER_TEMP/release/$tarball" | cut -d ' ' -f 1)
-          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
-          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
-          echo "notes-sha256=$(sha256sum "$RUNNER_TEMP/release/notes.md" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          {
+            echo "tarball=$tarball"
+            echo "sha256=$sha256"
+            echo "notes-sha256=$(sha256sum "$RUNNER_TEMP/release/notes.md" | cut -d ' ' -f 1)"
+          } >> "$GITHUB_OUTPUT"
           node <<'EOF' >> "$GITHUB_STEP_SUMMARY"
           const [pack] = JSON.parse(require('node:fs').readFileSync(`${process.env.RUNNER_TEMP}/pack.json`, 'utf8'));
           console.log(`### ${pack.id}, built to be staged\n`);

@@ -1,0 +1,29 @@
+# Traefik dials the app over IPv6, so the app's FROM is matched against an IPv6 peer too.
+tcp:
+  routers:
+    v1:
+      entryPoints: [v1]
+      rule: HostSNI(`*`)
+      service: v1
+    v2:
+      entryPoints: [v2]
+      rule: HostSNI(`*`)
+      service: v2
+  services:
+    v1:
+      loadBalancer:
+        serversTransport: pp1
+        servers:
+          - address: "[fd6e:7a5c:1b2d:40::10]:7021"
+    v2:
+      loadBalancer:
+        serversTransport: pp2
+        servers:
+          - address: "[fd6e:7a5c:1b2d:40::10]:7022"
+  serversTransports:
+    pp1:
+      proxyProtocol:
+        version: 1
+    pp2:
+      proxyProtocol:
+        version: 2

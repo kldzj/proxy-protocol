@@ -1,31 +1,52 @@
 {
   "name": "@kldzj/proxy-protocol",
-  "version": "1.0.2",
+  "description": "Read the PROXY protocol header (v1 and v2) on any Node.js server, from the load balancers you list. Visitor addresses, TLS details and every TLV, with no dependencies.",
+  "version": "2.0.0-rc.0",
   "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "typesVersions": {
+    "*": {
+      "socket-properties": [
+        "dist/socket-properties.d.ts"
+      ]
+    }
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./socket-properties": {
+      "types": "./dist/socket-properties.d.ts",
+      "default": "./dist/socket-properties.js"
+    },
+    "./package.json": "./package.json"
+  },
   "files": [
-    "dist/*"
+    "dist",
+    "CHANGELOG.md"
   ],
-  "license": "BSD",
-  "repository": "https://github.com/kldzj/proxy-protocol",
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "MIT",
+  "author": "Nikolai Kolodziej <npm@kldzj.dev>",
+  "homepage": "https://github.com/kldzj/proxy-protocol",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kldzj/proxy-protocol.git"
+  },
   "bugs": "https://github.com/kldzj/proxy-protocol/issues",
+  "packageManager": "pnpm@12.29.0",
   "scripts": {
-    "prebuild": "rimraf dist",
-    "build": "tsc",
-    "test": "nyc mocha",
-    "prepublishOnly": "yarn test && yarn build"
+    "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.json",
+    "pretest": "node -e \"for (const d of ['dist','build']) require('fs').rmSync(d,{recursive:true,force:true})\" && tsc -p tsconfig.json && tsc -p tsconfig.test.json",
+    "test": "node --test --enable-source-maps --test-concurrency=4 --test-timeout=30000 \"build/test/**/*.test.js\"",
+    "test:types": "tsc -p test-types && tsc -p test-types/socket-properties",
+    "prepublishOnly": "pnpm build && pnpm test"
   },
   "devDependencies": {
-    "@types/chai": "^4.2.18",
-    "@types/mocha": "^8.2.2",
-    "@types/node": "^15.12.2",
-    "chai": "^4.3.4",
-    "mocha": "^9.0.0",
-    "nyc": "^15.1.0",
-    "rimraf": "^3.0.2",
-    "ts-node": "^10.0.0",
-    "typescript": "^4.3.2"
-  },
-  "dependencies": {
-    "proxy-protocol-js": "^4.0.5"
+    "@types/node": "^22.20.7",
+    "typescript": "^7.0.2"
   }
 }

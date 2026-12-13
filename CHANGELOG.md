@@ -7,6 +7,84 @@ All notable changes to this package are documented here. The format follows
 Versions up to 1.0.1 have no changelog. The [git tags](https://github.com/kldzj/proxy-protocol/tags) show what
 they contain.
 
+## 2.0.0-rc.0
+
+2.0 is a new implementation, with `attach(server, options)` for any `net`, `http`, `https`, `tls` or `http2` server and
+a required `from` option.
+[Upgrading from 1.x](https://github.com/kldzj/proxy-protocol#upgrading-from-1x) lists what to change.
+
+### Changed
+
+- `from` is required. It lists the IPv4 and IPv6 addresses and CIDR ranges that may send a header. `from: 'anywhere'`
+  trusts every peer, as 1.x did. With `strict` on, connections from other addresses are closed as `untrusted`. With
+  `strict` off, they're handed on without being read.
+  [What happens to a connection](https://github.com/kldzj/proxy-protocol#what-happens-to-a-connection)
+- `strict` and `overrideRemote` now default to `true`, as 1.0.2 announced. Connections without a header are closed,
+  and `remoteAddress` and `remotePort` are the visitor's.
+- `remoteFamily` matches the address from the header. 1.x kept the server's own family.
+- `proxy(module, options)` returns a copy of the module and leaves the module itself unchanged. On the copy, only
+  `createServer` and `createSecureServer` call `attach` on each server they create, and the `Server` constructor isn't
+  wrapped.
+  [`proxy(module, options)`](https://github.com/kldzj/proxy-protocol#proxymodule-options)
+- Options are checked when `attach` or `proxy` is called. A missing `from`, an invalid address or range, an unknown
+  option and the removed 1.x options throw a `TypeError` that says what to do instead.
+- `ProtocolError` has a `code`, one of `'malformed'`, `'missing'`, `'untrusted'`, `'timeout'`, `'checksum'` and
+  `'unsupported'`. The bytes received are in `received`, a `Buffer` of at most 256 bytes, instead of `header`. The
+  messages are new and never contain the peer's bytes.
+- On a strict server, a connection that closes without sending anything is never handed on, and the server emits
+  `'proxyProtocolDrop'` for it.
+- With `strict` off, a listed peer that sends nothing is handed on once `headerTimeout` has passed. 1.0.2 closed and
+  reported such a connection after `timeout` ran out.
+- `server.close()`, `closeAllConnections()` and disposing the server with `await using` destroy the connections the
+  library still holds and drop them as `server-closed`, so closing no longer waits for a connection that is still
+  sending its header.
+- v1 addresses are checked, so a line with an invalid one is closed as `malformed`. Each address in a line keeps its own
+  family, even when it differs from the line's `TCP4` or `TCP6`, as with the plain IPv4 address nginx puts in a `TCP6`
+  line behind another proxy. IPv6 addresses from v1 lines are in the same format as Node.js's `remoteAddress`.
+- On Node.js before 26.14, the TLS sockets of a TLS server on a Unix socket or named pipe carry nothing from the header,
+  and the library warns once per process with the code `KLDZJ_PROXY_PROTOCOL_TLS_PIPE`.
+  [TLS servers on Node.js before 26.14](https://github.com/kldzj/proxy-protocol#tls-servers-on-nodejs-before-2614)
+- Requires Node.js 22 or later, and TypeScript 5.2 or later for the types.
+- The package has an exports map, so only `@kldzj/proxy-protocol`, `@kldzj/proxy-protocol/socket-properties` and
+  `@kldzj/proxy-protocol/package.json` can be imported.
+- No runtime dependencies.
+
+### Added
+
+- `attach(server, options)`, for any `net`, `http`, `https`, `tls` or `http2` server, including the one Express,
+  Fastify, NestJS or a Next.js custom server creates.
+  [Frameworks](https://github.com/kldzj/proxy-protocol#frameworks)
+- Sockets your code passes in with `emit('connection', socket)` are read too. Code already listening on the socket hears
+  the header, the server's app gets the rest, and a socket that other code read from first is closed as `unsupported`
+  unless the library can tell the bytes were put back.
+  [Sockets passed in](https://github.com/kldzj/proxy-protocol#sockets-passed-in-with-emitconnection)
+- Several attached servers, and copies of the library that share a global scope, read each connection's header once.
+  [One header per connection](https://github.com/kldzj/proxy-protocol#one-header-per-connection)
+- The `headerTimeout` option, a deadline for the whole header that counts from the moment the connection arrives and
+  applies on every kind of server. Its default is 10 seconds.
+  [`headerTimeout`](https://github.com/kldzj/proxy-protocol#headertimeout)
+- `proxyHeader(socket)`, which returns the parsed header with its version, command, family, transport, source and
+  destination. [The header](https://github.com/kldzj/proxy-protocol#the-header)
+- `@kldzj/proxy-protocol/socket-properties`, an import that adds `clientAddress`, `clientPort`, `proxyAddress` and
+  `proxyPort` to the type of `net.Socket`. [The visitor's address](https://github.com/kldzj/proxy-protocol#the-visitors-address)
+- Decoded v2 TLVs in `alpn`, `authority`, `uniqueId`, `netns`, `tls`, `aws`, `azure` and `gcp`. Every TLV, decoded or
+  not, is also in `tlvs`.
+- A CRC32C check for v2 headers that carry one. A mismatch closes the connection as `checksum`.
+- The `'proxyProtocolDrop'` event, with a reason and the socket, for a connection that ends before the library hands
+  it on or reports it, such as a health check that connects and closes. The library never logs these itself.
+  [Dropped connections](https://github.com/kldzj/proxy-protocol#dropped-connections)
+- Limits of 16 KiB and 64 TLVs on v2 headers. A header over either is closed as `malformed`.
+- Tests against real HAProxy, nginx and Traefik.
+
+### Removed
+
+- The `timeout` option. `headerTimeout` limits how long the header may take. For the 1.x idle timeout on `net` and
+  `tls` servers, call `socket.setTimeout(ms)` in the `'connection'` or `'secureConnection'` listener, and end the
+  socket on its `'timeout'` event.
+- The `ignoreStrictExceptions` option, which has had no effect since 1.0.2.
+- The `defaults` export, the wrapped module's `options` property and `server.proxyOptions`.
+- The `KLDZJ_PROXY_PROTOCOL_DEFAULTS` warning.
+
 ## 1.0.2 — 2026-12-11
 
 Stops PROXY headers the package cannot read from crashing the process, and fixes headers that arrive in more than
