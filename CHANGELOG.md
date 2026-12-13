@@ -7,7 +7,7 @@ All notable changes to this package are documented here. The format follows
 Versions up to 1.0.1 have no changelog. The [git tags](https://github.com/kldzj/proxy-protocol/tags) show what
 they contain.
 
-## 2.0.0-rc.0
+## 2.0.0-rc.0 — 2026-12-13
 
 2.0 is a new implementation, with `attach(server, options)` for any `net`, `http`, `https`, `tls` or `http2` server and
 a required `from` option.
