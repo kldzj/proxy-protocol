@@ -48,9 +48,13 @@ function watched(by: Library, name: string, options: library.Options, seen: stri
  * with what the servers did.
  */
 async function exchange(front: net.Server, seen: string[]): Promise<string> {
+  // A drop comes with the accepted socket's 'close', which on Windows can follow the client's.
+  const accepted: Promise<unknown>[] = [];
+  front.on('connection', (socket: net.Socket) => accepted.push(new Promise((resolve) => socket.once('close', resolve))));
   const port = await listen(front);
   const client = await send(port, [Buffer.concat([V1_HEADER, SECOND, request('GET', Buffer.alloc(0))])]);
   await bounded(client.closed, 5_000, 'the answer');
+  await bounded(Promise.all(accepted), 5_000, 'the servers to close the connection');
   const answer = client.received().toString('latin1');
   return [answer.split('\r\n')[0], answer.slice(answer.indexOf('\r\n\r\n') + 4), ...seen].join(' | ');
 }

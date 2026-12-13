@@ -1009,7 +1009,13 @@ test(
   'two connections from one address and port to two local addresses of a TLS server each get their own header',
   {
     skip:
-      process.platform === 'darwin' ? '127.0.0.2 needs an alias on macOS' : HAS_TLS_SOCKET ? 'tlsSocket.socket links the two from Node.js 26.14' : false,
+      process.platform === 'darwin'
+        ? '127.0.0.2 needs an alias on macOS'
+        : process.platform === 'win32'
+          ? 'Windows binds one local address and port once'
+          : HAS_TLS_SOCKET
+            ? 'tlsSocket.socket links the two from Node.js 26.14'
+            : false,
   },
   async () => {
     const server = tls.createServer({ key: KEY, cert: CERT }, (secure) => secure.end(String(secure.remoteAddress)));
