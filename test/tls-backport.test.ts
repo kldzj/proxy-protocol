@@ -94,14 +94,19 @@ test('a TLS socket other code makes over a socket an attached server read is tha
             client.write(V1_HEADER);
             const secure = tls.connect({ socket: client, servername: 'localhost', ca: CERT });
             secure.on('error', () => {});
-            await bounded(once(secure, 'secureConnect'), 5_000, name);
-            secure.end(Buffer.concat([sent, GET]));
-            const response = parseResponse(await bounded(readAll(secure), 5_000, name));
-            assert.equal(response.status, status, name);
-            if (status === 200) assert.deepEqual(response.body, { remoteAddress: VISITOR.address, source: VISITOR }, name);
-            assert.deepEqual(innerErrors, [], name);
-            assert.deepEqual(innerDrops, [], name);
-            assert.deepEqual(inspectState(inner), { pending: 0, links: 0 }, name);
+            try {
+              await bounded(once(secure, 'secureConnect'), 5_000, `${name} handshake`);
+              // GET requests Connection: close. Let the server answer before starting TLS shutdown on the client.
+              secure.write(Buffer.concat([sent, GET]));
+              const response = parseResponse(await bounded(readAll(secure), 5_000, `${name} response`));
+              assert.equal(response.status, status, name);
+              if (status === 200) assert.deepEqual(response.body, { remoteAddress: VISITOR.address, source: VISITOR }, name);
+              assert.deepEqual(innerErrors, [], name);
+              assert.deepEqual(innerDrops, [], name);
+              assert.deepEqual(inspectState(inner), { pending: 0, links: 0 }, name);
+            } finally {
+              secure.destroy();
+            }
           }
         } finally {
           await close(outer);

@@ -103,6 +103,7 @@ export interface TlsServed {
   seen: Seen[];
   /** Raw sockets that reached the server's 'connection' listeners. */
   handed: net.Socket[];
+  rawClosed: Promise<void>[];
   clientErrors: ClientErrorRecord[];
   close(): Promise<void>;
 }
@@ -126,6 +127,7 @@ export async function serveTls(
 ): Promise<TlsServed> {
   const seen: Seen[] = [];
   const handed: net.Socket[] = [];
+  const rawClosed: Promise<void>[] = [];
   const clientErrors: ClientErrorRecord[] = [];
   const config = { key: KEY, cert: CERT, ...secure };
   const answer = (socket: net.Socket) => JSON.stringify({ remoteAddress: socket.remoteAddress, remotePort: socket.remotePort });
@@ -152,7 +154,10 @@ export async function serveTls(
       res.end(answer(req.socket));
     });
   }
-  server.on('connection', (socket: net.Socket) => handed.push(socket));
+  server.on('connection', (socket: net.Socket) => {
+    handed.push(socket);
+    rawClosed.push(new Promise((resolve) => socket.once('close', () => resolve())));
+  });
   server.on('tlsClientError', (error: NodeJS.ErrnoException, socket: tls.TLSSocket) => {
     clientErrors.push({ code: error.code, remoteAddress: socket.remoteAddress, remotePort: socket.remotePort, header: proxyHeader(socket) });
     // https and http2 destroy it themselves; a tls server leaves that to the app
@@ -173,6 +178,7 @@ export async function serveTls(
     path,
     seen,
     handed,
+    rawClosed,
     clientErrors,
     close: async () => {
       for (const socket of pathClients) socket.destroy();
@@ -250,7 +256,8 @@ export function sawVisitor(s: TlsServed, from: number, visitor: { address: strin
 
 export async function settled(s: TlsServed): Promise<void> {
   await until(async () => (await connectionCount(s.server)) === 0);
-  await new Promise((resolve) => setImmediate(resolve));
+  // Node can decrement the count before the raw socket emits 'close', which releases its handshake link.
+  await bounded(Promise.all(s.rawClosed), 5_000, 'the raw sockets to close');
 }
 
 let hello: Promise<Buffer> | undefined;

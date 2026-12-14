@@ -7,7 +7,7 @@ import readline from 'node:readline';
 import { Duplex, duplexPair, Readable, Writable } from 'node:stream';
 import tls from 'node:tls';
 import { attach } from '../src/attach';
-import { HOST, prefixed, V1_HEADER } from './helpers';
+import { HOST, prefixed, serverRead, V1_HEADER } from './helpers';
 import { CERT, KEY } from './tls-helpers';
 
 // Live comparisons for what an app sees of a connection, run side by side with plain Node in the same process. A socket
@@ -140,11 +140,11 @@ function watch(socket: Duplex, kind: AppKind): { view: AppView; done(): AppView 
 const settle = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * Waits until the app's socket closes, or until nothing the view records has changed for a few checks in a row, each a
- * turn of the event loop after the last: 3 once the socket has read `total` bytes from the wire, else 10, for a socket
- * that stops reading at its mark.
+ * A reader drains the socket through 'close'. A paused app may leave bytes buffered, either all that remain or enough
+ * to stop reads at its highWaterMark. Only then can an unchanged view mean it's done: the first or last write may
+ * still be on its way.
  */
-async function steady(get: () => { socket?: Duplex; view?: AppView }, total: number): Promise<void> {
+async function steady(get: () => { socket?: net.Socket; view?: AppView }, total: number): Promise<void> {
   const start = Date.now();
   let last = '';
   let same = 0;
@@ -152,34 +152,33 @@ async function steady(get: () => { socket?: Duplex; view?: AppView }, total: num
     await settle(8);
     const { socket, view } = get();
     if (socket === undefined || view === undefined) continue;
-    if (socket.destroyed && socket.closed) break;
-    const read = (socket as net.Socket).bytesRead ?? total;
-    const now = JSON.stringify(view) + socket.readableLength;
+    if (view.closed) return;
+    const { bytesRead, readableLength, readableHighWaterMark } = socket;
+    if (socket.destroyed || socket.readableFlowing || readableLength === 0 || (bytesRead < total && readableLength < readableHighWaterMark)) {
+      same = 0;
+      continue;
+    }
+    // Give the app and front their deferred reads and resumes before taking a paused snapshot.
+    const now = JSON.stringify([view, bytesRead, readableLength]);
     same = now === last ? same + 1 : 0;
     last = now;
-    if (same >= (read >= total ? 3 : 10)) break;
+    if (same >= (bytesRead >= total ? 3 : 10)) return;
   }
-  await settle(2);
+  const { socket } = get();
+  throw new Error(`Socket did not settle: read ${socket?.bytesRead} of ${total} bytes, buffered ${socket?.readableLength}, flowing ${socket?.readableFlowing}`);
 }
 
-/**
- * Sends the header and the payload in one write, or the first part, and the rest once the server has read it, as
- * `read()` tells, or 10 ms later.
- */
-async function write(client: net.Socket | Duplex, shape: Shape, header: Buffer, payload: Buffer, read?: () => number): Promise<void> {
-  const send = (bytes: Buffer): Promise<void> => new Promise((resolve) => client.write(bytes, () => resolve()));
+/** Sends the header and payload together, or waits for the server to read the first part before sending the rest. */
+async function write(client: net.Socket, shape: Shape, header: Buffer, payload: Buffer): Promise<void> {
   if (shape === 'together') {
     client.end(Buffer.concat([header, payload]));
     return;
   }
   const first = shape === 'apart' ? header : Buffer.concat([header, payload.subarray(0, CUT)]);
   const rest = shape === 'apart' ? payload : payload.subarray(CUT);
-  if (first.length > 0) await send(first);
-  if (read === undefined) {
-    await settle(10);
-  } else {
-    for (const start = Date.now(); read() < first.length && Date.now() - start < 1_000; ) await settle(1);
-    await settle(2);
+  if (first.length > 0) {
+    client.write(first);
+    await serverRead(client, first.length);
   }
   client.end(rest);
 }
@@ -202,13 +201,15 @@ export async function direct(kind: AppKind, attached: boolean, shape: Shape, mar
   await once(client, 'connect');
   const header = attached ? HEADER : Buffer.alloc(0);
   const payload = mutate(PAYLOAD, mutation);
-  await write(client, shape, header, payload);
-  await steady(() => ({ socket: raw, view: watched?.view }), header.length + payload.length);
-  const view = watched?.done() ?? missing();
-  raw?.destroy();
-  client.destroy();
-  server.close();
-  return view;
+  try {
+    await write(client, shape, header, payload);
+    await steady(() => ({ socket: raw, view: watched?.view }), header.length + payload.length);
+    return watched?.done() ?? missing();
+  } finally {
+    raw?.destroy();
+    client.destroy();
+    server.close();
+  }
 }
 
 function missing(): AppView {
@@ -459,16 +460,19 @@ export async function passed(front: Front, kind: AppKind, via: Via, shape: Shape
   await once(client, 'connect');
   const payload = mutate(PAYLOAD, mutation);
   const header = loose ? Buffer.alloc(0) : HEADER;
-  await write(client, shape, header, payload, () => raw?.bytesRead ?? 0);
-  // the fronts that resume later do so 20 ms after the emit
-  await settle(25);
-  await steady(() => ({ socket: handed, view: watched?.view }), header.length + payload.length);
-  const app = watched?.done() ?? missing();
-  raw?.destroy();
-  client.destroy();
-  outer.close();
-  target.close();
-  return { app, heard: log.heard };
+  try {
+    await write(client, shape, header, payload);
+    // the fronts that resume later do so 20 ms after the emit
+    await settle(25);
+    await steady(() => ({ socket: handed, view: watched?.view }), header.length + payload.length);
+    const app = watched?.done() ?? missing();
+    return { app, heard: log.heard };
+  } finally {
+    raw?.destroy();
+    client.destroy();
+    outer.close();
+    target.close();
+  }
 }
 
 export type Source = 'pair' | 'sync' | 'async' | 'direct push' | 'unshift' | 'bypass' | 'latin1' | 'base64';
