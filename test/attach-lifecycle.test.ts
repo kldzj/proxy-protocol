@@ -1174,20 +1174,32 @@ function rows(kind: Kind, servers: Record<'listedStrict' | 'listedLax' | 'unlist
   return list;
 }
 
-const TABLE_TIMEOUT = 150;
+// As in the partial-header tests, allow a full second for the bytes to arrive. With 50 clients the reset rows
+// also need the server to read the partial header and receive the reset before this same deadline.
+const TABLE_TIMEOUT = 1_000;
 
 /** Runs one scenario; returns false if the connection was still open after 5 s. */
 async function play(scenario: Scenario): Promise<boolean> {
   const client = await send(scenario.served.port, scenario.chunks, { waitForServerRead: false });
-  const closedWithin = (ms: number) => Promise.race([client.closed.then(() => true), delay(ms).then(() => false)]);
+  const closedWithin = (ms: number) => new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => resolve(false), ms);
+    client.closed.then(() => {
+      clearTimeout(timer);
+      resolve(true);
+    });
+  });
   switch (scenario.then) {
     case 'end':
       client.socket.end();
       break;
-    case 'reset':
+    case 'reset': {
       await serverRead(client.socket, scenario.chunks[0]!.length);
+      const accepted = serverSide(client.socket);
+      assert.ok(accepted && !accepted.destroyed, `${scenario.name}: the server closed before the client could reset`);
+      assert.equal(accepted.bytesRead, scenario.chunks[0]!.length, scenario.name);
       client.socket.resetAndDestroy();
       break;
+    }
     case 'linger':
       // past the deadline, so the app has the connection by then
       if (!(await closedWithin(TABLE_TIMEOUT * 2))) client.socket.end();
