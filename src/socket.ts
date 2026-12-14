@@ -9,14 +9,18 @@ const REMOTE = ['remoteAddress', 'remotePort', 'remoteFamily'] as const;
 const CLIENT = ['clientAddress', 'clientPort', 'proxyAddress', 'proxyPort'] as const;
 const ADDRESSES = [...REMOTE, ...CLIENT] as const;
 
-// Not enumerable, like Node's own getters, so Object.keys(socket) and a spread look as they do without the library. All
-// or none are defined, as a Proxy may refuse any one of them.
+// Not enumerable, like Node's own getters, so Object.keys(socket) and a spread look as they do without the library.
+const writable = (value: unknown): PropertyDescriptor => ({ value, writable: true, enumerable: false, configurable: true });
+// Without `writable`, so a property of the socket's own keeps whether it can be written, and a new one can't be.
+const fixed = (value: unknown): PropertyDescriptor => ({ value, enumerable: false, configurable: true });
+
+// All or none are defined, as a Proxy may refuse any one of them.
 function defineAll(socket: object, properties: [string, PropertyDescriptor][]): boolean {
   const before = properties.map(([name]) => Reflect.getOwnPropertyDescriptor(socket, name));
   let done = 0;
   while (done < properties.length) {
     const [name, descriptor] = properties[done]!;
-    if (!Reflect.defineProperty(socket, name, { configurable: true, enumerable: false, ...descriptor })) break;
+    if (!Reflect.defineProperty(socket, name, descriptor)) break;
     done++;
   }
   if (done === properties.length) return true;
@@ -69,14 +73,14 @@ export function applyHeader(socket: net.Socket, header: ProxyHeader, overrideRem
     const { address, port } = source;
     const family = isIPv4(address) ? 'IPv4' : 'IPv6';
     const properties: [string, PropertyDescriptor][] = [
-      ['clientAddress', { value: address, writable: true }],
-      ['clientPort', { value: port, writable: true }],
-      ['proxyAddress', { value: destination.address, writable: true }],
-      ['proxyPort', { value: destination.port, writable: true }],
+      ['clientAddress', writable(address)],
+      ['clientPort', writable(port)],
+      ['proxyAddress', writable(destination.address)],
+      ['proxyPort', writable(destination.port)],
     ];
     if (overrideRemote) {
       // values rather than getters, as a getter of its own on each socket would leave all but the first in V8's slow mode
-      properties.push(['remoteAddress', { value: address }], ['remotePort', { value: port }], ['remoteFamily', { value: family }]);
+      properties.push(['remoteAddress', fixed(address)], ['remotePort', fixed(port)], ['remoteFamily', fixed(family)]);
     }
     // already read when the connection arrived, so Node answers from its cache
     const peer = overrideRemote ? { address: socket.remoteAddress, port: socket.remotePort } : undefined;
@@ -102,9 +106,25 @@ export function copyApplied(from: object, to: net.Socket): boolean {
   const peer = peerOf(from);
   if (peer !== undefined && !setPeer(to, peer)) return false;
   const properties: [string, PropertyDescriptor][] = [];
+  let permanent = false;
   for (const name of ADDRESSES) {
     const descriptor = Object.getOwnPropertyDescriptor(from, name);
-    if (descriptor) properties.push([name, descriptor]);
+    if (descriptor) {
+      if (!descriptor.configurable) permanent = true;
+      properties.push([name, descriptor]);
+    }
+  }
+  // Sealing the raw socket made its descriptors permanent. Try the whole copy against the same
+  // constraints first, as a later refusal couldn't undo even the first of those definitions.
+  if (permanent) {
+    if (types.isProxy(to)) return false;
+    const trial = Object.create(null);
+    for (const [name] of properties) {
+      const current = Reflect.getOwnPropertyDescriptor(to, name);
+      if (current) Object.defineProperty(trial, name, current);
+    }
+    if (!Object.isExtensible(to)) Object.preventExtensions(trial);
+    for (const [name, descriptor] of properties) if (!Reflect.defineProperty(trial, name, descriptor)) return false;
   }
   return defineAll(to, properties);
 }

@@ -96,6 +96,28 @@ test('other events reach the original emit with their arguments and return value
   assert.deepEqual(got, [[1, 'two']]);
 });
 
+test("a delayed 'connection' keeps the socket and any extra arguments, including an explicit undefined", async () => {
+  const server = attach(net.createServer(), { from: 'anywhere' });
+  const received: unknown[][] = [];
+  server.on('connection', (...args: unknown[]) => received.push(args));
+  const extra = {};
+  try {
+    for (const tail of [[], [undefined], [extra, undefined, 42]]) {
+      const stream = new PassThrough();
+      assert.equal(server.emit('connection', stream, ...tail), true);
+      stream.write(V1_HEADER);
+      await until(() => received.length > 0);
+      const args = received.shift()!;
+      assert.equal(args.length, 1 + tail.length);
+      assert.equal(args[0], stream);
+      for (const [i, value] of tail.entries()) assert.equal(args[i + 1], value);
+      stream.destroy();
+    }
+  } finally {
+    server.close();
+  }
+});
+
 test('a prototype emit patched after attach still runs, for connections too', async () => {
   class Server extends net.Server {}
   const server = new Server();
@@ -873,7 +895,7 @@ test('a stream that starts to decode before it is handed on is closed as unsuppo
     };
     stream.on(hook, run);
   };
-  const cases: Record<string, { strict: boolean; run(stream: Duplex, emit: () => void): Promise<void> | void }> = {
+  const cases: Record<string, { strict: boolean; socket?: boolean; run(stream: Duplex, emit: () => void): Promise<void> | void }> = {
     'its header already in, as the library listens': {
       strict: true,
       run: (stream, emit) => {
@@ -906,6 +928,20 @@ test('a stream that starts to decode before it is handed on is closed as unsuppo
         stream.push(Buffer.concat([V1_HEADER, SAID]));
       },
     },
+    "a socket with a wrapper on removeListener and no 'removeListener' listeners": {
+      strict: true,
+      socket: true,
+      run: (stream, emit) => {
+        const remove = stream.removeListener;
+        stream.removeListener = function (event, listener) {
+          const result = remove.call(this, event, listener);
+          if (event === 'end') this.setEncoding('utf8');
+          return result;
+        };
+        emit();
+        stream.push(Buffer.concat([V1_HEADER, SAID]));
+      },
+    },
     'no header, at the deadline, without strict': {
       strict: false,
       run: async (stream, emit) => {
@@ -924,7 +960,7 @@ test('a stream that starts to decode before it is handed on is closed as unsuppo
       },
     },
   };
-  for (const [name, { strict, run }] of Object.entries(cases)) {
+  for (const [name, { strict, socket, run }] of Object.entries(cases)) {
     await t.test(name, async () => {
       const server = http.createServer();
       const reached: string[] = [];
@@ -940,7 +976,7 @@ test('a stream that starts to decode before it is handed on is closed as unsuppo
       const outcomes: string[] = [];
       server.on('proxyProtocolError', (error: { code: string }) => outcomes.push(`error ${error.code}`));
       server.on('proxyProtocolDrop', (reason: string) => outcomes.push(`drop ${reason}`));
-      const stream = new Duplex({ read() {}, write: (_chunk, _encoding, callback) => callback() });
+      const stream = socket ? new net.Socket() : new Duplex({ read() {}, write: (_chunk, _encoding, callback) => callback() });
       await run(stream, () => server.emit('connection', stream));
       await until(() => outcomes.length > 0 || reached.length > 0);
       await turns();
@@ -1211,9 +1247,12 @@ test("the library keeps what it learns about a socket outside it, in one registr
   const registry = (globalThis as Record<symbol, object>)[key]!;
   // a later version may add members
   assert.equal(Object.isExtensible(registry), true);
-  assert.deepEqual(Reflect.ownKeys(registry), ['read', 'headers', 'peers', 'servers', 'taken', 'warned']);
+  assert.deepEqual(Reflect.ownKeys(registry), ['read', 'headers', 'peers', 'servers', 'taken', 'warned', 'handshakes', 'bySocket', 'refused']);
   for (const name of Reflect.ownKeys(registry)) assert.deepEqual(fixed(Object.getOwnPropertyDescriptor(registry, name)), [false, false, false]);
-  const { read, headers, peers, servers, taken, warned } = registry as Record<string, unknown>;
+  const { read, headers, peers, servers, taken, warned, handshakes, bySocket, refused } = registry as Record<string, unknown>;
+  assert.ok(types.isMap(handshakes));
+  assert.ok(types.isWeakMap(bySocket));
+  assert.ok(types.isWeakSet(refused));
   assert.deepEqual([read, headers, peers, servers, taken, warned].map((member) => [types.isWeakSet(member), types.isWeakMap(member), types.isSet(member)]), [
     [true, false, false],
     [false, true, false],

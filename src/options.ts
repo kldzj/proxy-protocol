@@ -21,6 +21,7 @@ export interface ResolvedOptions {
 }
 
 const KNOWN = ['from', 'strict', 'overrideRemote', 'headerTimeout'];
+const MAX_CACHED_PEERS = 1024;
 
 const HINTS: Record<string, string> = {
   ignoreStrictExceptions: 'rejected connections never throw in 2.0, listen for the \'proxyProtocolError\' event instead',
@@ -190,10 +191,14 @@ export function resolveOptions(options: unknown, caller: 'attach' | 'proxy'): Re
     else lists[type].addSubnet(host, prefix, type);
   });
 
+  // The lists never change. Load balancers connect repeatedly from a small set of addresses.
+  // Keep only matches, so unrelated traffic can't displace them.
+  const trusted = new Set<string>();
   return {
     ...base,
     trusts(peer) {
       if (typeof peer !== 'string') return false;
+      if (trusted.has(peer)) return true;
       let address = peer;
       const zone = address.indexOf('%');
       if (zone >= 0) {
@@ -203,11 +208,18 @@ export function resolveOptions(options: unknown, caller: 'attach' | 'proxy'): Re
       }
       const family = isIP(address);
       if (family === 0) return false;
+      let matched: boolean;
       if (family === 6) {
         const bytes = toBytes(address);
-        if (isMapped(bytes)) return lists.ipv4.check(formatV4(bytes.subarray(12)), 'ipv4');
+        matched = isMapped(bytes) ? lists.ipv4.check(formatV4(bytes.subarray(12)), 'ipv4') : lists.ipv6.check(address, 'ipv6');
+      } else {
+        matched = lists.ipv4.check(address, 'ipv4');
       }
-      return family === 4 ? lists.ipv4.check(address, 'ipv4') : lists.ipv6.check(address, 'ipv6');
+      if (matched && zone < 0) {
+        if (trusted.size >= MAX_CACHED_PEERS) trusted.clear();
+        trusted.add(address);
+      }
+      return matched;
     },
   };
 }

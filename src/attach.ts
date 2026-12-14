@@ -5,9 +5,9 @@ import { MAX_RECEIVED, ProtocolError, type ProtocolErrorCode } from './errors';
 import type { ProxyHeader } from './header';
 import { type Options, type ResolvedOptions, resolveOptions } from './options';
 import { type Decision, decide, needed, signatureMatched, V2_MAX } from './parse';
-import { attachedBy, isTaken, opaque, refusal, setAttached, setTaken, shared } from './registry';
+import { attachedBy, isTaken, markRefusedTls, opaque, refusal, refusedTls, setAttached, setTaken, shared } from './registry';
 import { applyHeader, fits, headerOf, markRead, wasRead } from './socket';
-import { carry, inherit, type Refusal, release as unlinkTls, remember, sweep } from './tls-link';
+import { carry, inherit, type Refusal, release as unlinkTls, remember, sweep, unreadableEnds } from './tls-link';
 
 /**
  * Why a connection the library held, or dropped as it arrived, ended without reaching your code or
@@ -37,7 +37,7 @@ export interface State {
   links: Map<string, net.Socket>;
   /** Raw sockets of TLS servers with a header and no addresses, such as a pipe's, which only `tlsSocket.socket` can link. */
   unkeyed: Set<net.Socket>;
-  /** How many more raw sockets `links` and `unkeyed` take before the destroyed ones are swept out of them. */
+  /** How many more raw or TLS sockets before destroyed entries are swept out of `links` and `unkeyed`. */
   sweepIn: number;
   /** How many times close() or closeAllConnections() has been called, for a hand-on that one interrupts. */
   shutdowns: number;
@@ -87,8 +87,13 @@ const OPAQUE_UNDER = "The TLS socket is over a Proxy, whose traps would answer f
 const HELD_UNDER =
   'The TLS socket was made over a socket that an attached server still holds for its PROXY protocol header. Make the TLS socket once your code has the socket from that server.';
 const UNLINKED =
-  "The socket takes no new properties, so Node.js can't report its addresses, and before Node.js 26.14 the library needs them to link the TLS socket made over it to the socket's header. Pass in a stream the library can add properties to.";
-const REFUSALS: Record<Refusal, string> = { opaque: OPAQUE_UNDER, held: HELD_UNDER, uncarried: UNCARRIED, unlinked: UNLINKED };
+  "Node.js can't report the socket's addresses, which the library needs to link the TLS socket to its header. Pass the socket in before sealing it.";
+const EARLY = "The library can't link this TLS socket to the connection under it during the handshake. Pass it on from the TLS server's 'secureConnection' listener.";
+const LISTENER_HOOK = "A stream hook threw while the library was setting up the connection. Check the stream's newListener and removeListener hooks.";
+const READ_FAILED = "The stream threw while the library was reading the PROXY protocol header. Check its read() method and 'data' listeners.";
+const REFUSALS: Record<Refusal['reason'], string> = {
+  opaque: OPAQUE_UNDER, held: HELD_UNDER, uncarried: UNCARRIED, unlinked: UNLINKED, early: EARLY, hook: LISTENER_HOOK,
+};
 const FROZEN = "The socket is frozen, so the library can't listen to it for its PROXY protocol header or put the visitor's address on it. Pass in a stream that isn't frozen.";
 const timedOut = (ms: number) => `No complete PROXY protocol header arrived within headerTimeout (${ms} ms). Check that the proxy sends one, or raise headerTimeout.`;
 
@@ -240,30 +245,63 @@ export function install<S extends net.Server>(server: S, caller: Caller, resolve
       return this.listenerCount('close') > 0;
     }
     if (event === 'close' || event === 'listening') state.stopping = false;
+    let failure: { thrown: unknown } | undefined;
     if (event === 'connection' && socket instanceof Duplex) {
-      if (uncarried.has(socket)) return false;
+      // What emit returns before any listener runs, even if the socket is held or refused.
+      const heard = this.listenerCount('connection') > 0;
+      if (refusedTls(socket)) return heard;
       // before its read mark, which its traps would answer for
-      if (opaque(socket)) return connection(this, state, socket as net.Socket, arguments);
+      if (opaque(socket)) return connection(this, state, socket as net.Socket, arguments, heard);
       if (!wasRead(socket)) {
         const inherited = inherit(socket);
-        if (inherited === undefined) return connection(this, state, socket as net.Socket, arguments);
-        if (inherited !== true) return refuseTls(this, state, socket as net.Socket, inherited);
+        if (inherited === undefined) return connection(this, state, socket as net.Socket, arguments, heard);
+        if (inherited !== true && 'reason' in inherited) {
+          refuseTls(this, state, socket as net.Socket, inherited);
+          return heard;
+        }
+        if (inherited !== true) failure = inherited;
       }
       // Read by another attached server, so its TLSSocket is linked here. One that couldn't be would go on unread. A
       // frozen socket takes no listeners, so Node's tls throws on it, as it does without the library.
-      if (state.secure && !remember(state, socket as net.Socket, headerOf(socket) !== undefined) && !Object.isFrozen(socket)) {
-        return refuseTls(this, state, socket as net.Socket, 'unlinked');
+      if (state.secure) {
+        let linkable;
+        try {
+          linkable = remember(state, socket as net.Socket, headerOf(socket) !== undefined);
+        } catch (error) {
+          // As for a held stream, keep the setup exception even if a hook throws again during cleanup.
+          try {
+            refuseTls(this, state, socket as net.Socket, { reason: 'hook', cleanup: unlinkTls(socket) });
+          } finally {
+            throw error;
+          }
+        }
+        if (!linkable && !Object.isFrozen(socket)) {
+          refuseTls(this, state, socket as net.Socket, { reason: 'unlinked' });
+          if (failure) throw failure.thrown;
+          return heard;
+        }
+        if (typeof linkable === 'object') failure ??= linkable;
       }
     }
     // before Node's tls, https and http2 listeners see the TLSSocket
     if (state.secure) {
       const tlsSocket = event === 'secureConnection' ? socket : event === 'tlsClientError' || event === 'keylog' ? second : undefined;
       if (tlsSocket instanceof net.Socket) {
-        if (uncarried.has(tlsSocket)) return false;
-        if (!carry(state, tlsSocket)) return refuseTls(this, state, tlsSocket, 'uncarried');
+        if (refusedTls(tlsSocket)) return false;
+        // A linked TLSSocket reports the visitor's address, which must not be looked up as a 4-tuple.
+        if (!wasRead(tlsSocket)) {
+          const result = carry(state, tlsSocket);
+          if (result !== true && 'reason' in result) {
+            refuseTls(this, state, tlsSocket, result);
+            return false;
+          }
+          if (result !== true) failure = result;
+        }
       }
     }
-    return Reflect.apply(own ?? Object.getPrototypeOf(server).emit, this, arguments);
+    const delivered = Reflect.apply(own ?? Object.getPrototypeOf(server).emit, this, arguments);
+    if (failure) throw failure.thrown;
+    return delivered;
   }
 
   Object.defineProperty(server, 'emit', { value: emit, writable: true, configurable: true, enumerable: false });
@@ -303,12 +341,12 @@ function wrapClose(server: net.Server, state: State, name: 'close' | 'closeAllCo
         });
       }
       // A stream's hooks run as it is let go, and may throw. The rest are let go and the server closed all the same.
-      let failure: { error: unknown } | undefined;
+      let failure: { thrown: unknown } | undefined;
       const attempt = (step: () => unknown): void => {
         try {
           step();
-        } catch (error) {
-          failure ??= { error };
+        } catch (thrown) {
+          failure ??= { thrown };
         }
       };
       const deferred: (() => unknown)[] = [];
@@ -320,7 +358,9 @@ function wrapClose(server: net.Server, state: State, name: 'close' | 'closeAllCo
           // and nothing destroyed is linked. Destroyed streams that never emit 'close' would stay linked.
           for (let swept = true; state.pending.size > 0 || swept; ) {
             for (const shut of state.pending.values()) attempt(shut);
-            swept = state.secure && sweep(state, attempt);
+            const result = state.secure && sweep(state);
+            swept = result !== false;
+            if (typeof result === 'object') failure ??= result;
           }
         } finally {
           state.deferred = undefined;
@@ -331,7 +371,7 @@ function wrapClose(server: net.Server, state: State, name: 'close' | 'closeAllCo
         } finally {
           for (const call of deferred) attempt(call);
         }
-        if (failure) throw failure.error;
+        if (failure) throw failure.thrown;
         return result;
       } finally {
         state.closing--;
@@ -341,10 +381,13 @@ function wrapClose(server: net.Server, state: State, name: 'close' | 'closeAllCo
   Object.defineProperty(server, name, { value: wrapper, writable: true, configurable: true, enumerable: false });
 }
 
-function connection(server: net.Server, state: State, socket: net.Socket, args: IArguments): boolean {
+function connection(server: net.Server, state: State, socket: net.Socket, args: IArguments, heard: boolean): boolean {
   const { options } = state;
-  // what the emit returns without the library: whether anyone listens as the socket arrives
-  const heard = server.listenerCount('connection') > 0;
+  // Node's first remoteAddress lookup may itself need to add a property to a socket passed in already sealed.
+  if (state.secure && !opaque(socket) && unreadableEnds(socket)) {
+    if (!isTaken(socket)) refuseTls(server, state, socket, { reason: 'unlinked' });
+    return heard;
+  }
   // before the check below, as a stream's own remoteAddress getter may pass it to another attached server
   const listed = options.trusts(socket.remoteAddress);
   // Before the marks below, which its traps would answer for. A TLSSocket over it reports the peer, which a server
@@ -371,32 +414,29 @@ function connection(server: net.Server, state: State, socket: net.Socket, args: 
     // It takes no listeners, so it can't be held, and its destroy() throws as other code's listeners do.
     settleAtArrival(server, state, socket, 'proxyProtocolError', new ProtocolError('unsupported', FROZEN, EMPTY));
   } else {
-    hold(server, state, socket, listed, Array.from(args));
+    // Node emits just the event and the socket. Only an emit from other code may have more to keep.
+    hold(server, state, socket, listed, args.length === 2 ? undefined : Array.from(args));
   }
   return heard;
 }
 
-// TLS sockets that refused what their raw socket had, which no listener of an attached server hears of again
-const uncarried = new WeakSet<object>();
-
 // Closes a TLS socket, or a raw socket under one to come, that would show the app the proxy's address, or be read again
 // by another attached server.
-function refuseTls(server: net.Server, state: State, socket: net.Socket, why: Refusal): boolean {
-  uncarried.add(socket);
+function refuseTls(server: net.Server, state: State, socket: net.Socket, { reason, cleanup }: Refusal): void {
+  markRefusedTls(socket);
   // Read before the destroy, so that Node answers from its cache with the peer's address for the logs. Its getter throws
   // on a socket sealed before then.
   try {
     void socket.remoteAddress;
   } catch {}
-  settleAtArrival(server, state, socket, 'proxyProtocolError', new ProtocolError('unsupported', REFUSALS[why], EMPTY));
-  return false;
+  settleAtArrival(server, state, socket, 'proxyProtocolError', new ProtocolError('unsupported', REFUSALS[reason], EMPTY), cleanup);
 }
 
-function settleAtArrival(server: net.Server, state: State, socket: net.Socket, event: string, value: unknown): void {
+function settleAtArrival(server: net.Server, state: State, socket: net.Socket, event: string, value: unknown, teardown?: () => void): void {
   const resource = new AsyncResource('PROXY_PROTOCOL');
   // after this emit returns, as from a held socket, and queued before the stream's hooks run
   later(state, () => resource.runInAsyncScope(state.originalEmit, server, event, value, socket));
-  letGo(socket);
+  letGo(socket, teardown);
 }
 
 // Emits an outcome on the next tick, ahead of the server's 'close'.
@@ -474,7 +514,7 @@ function peerGone(socket: net.Socket): boolean {
   return socket.remoteAddress === undefined && socket.localAddress !== undefined && !socket.connecting;
 }
 
-function hold(server: net.Server, state: State, socket: net.Socket, listed: boolean, args: unknown[]): void {
+function hold(server: net.Server, state: State, socket: net.Socket, listed: boolean, args: unknown[] | undefined): void {
   const { options } = state;
   // Carries the async context of the connection's arrival to the listeners.
   const resource = new AsyncResource('PROXY_PROTOCOL');
@@ -508,7 +548,7 @@ function hold(server: net.Server, state: State, socket: net.Socket, listed: bool
   const timer = setTimeout(onDeadline, wait);
   timer.unref();
   // so that what the stream emits as the library reads it, or as its hooks run, settles it rather than throwing
-  if (!add(['error', onError], ['close', onClose], ['end', onEnd])) return;
+  if (!add('error', onError) || !add('close', onClose) || !add('end', onEnd)) return;
   if (consumed()) {
     // Other code read from the stream. A count shows whether it puts the bytes back before the library reads.
     if (!counted) {
@@ -535,19 +575,20 @@ function hold(server: net.Server, state: State, socket: net.Socket, listed: bool
     if (decided || settled) return;
     lifted = later && socket.readableFlowing === null;
     others = socket.listenerCount('readable') > 0;
-    add(['readable', onReadable]);
+    add('readable', onReadable);
   }
 
   // Returns false if a 'newListener' hook settled the connection, which removed the listeners before the one it was for.
-  function add(...listeners: [string, (...args: any[]) => void][]): boolean {
-    for (const [event, listener] of listeners) {
+  function add(event: string, listener: () => void): boolean {
+    try {
       socket.on(event, listener);
-      if (settled) {
-        socket.removeListener(event, listener);
-        return false;
-      }
+    } catch (error) {
+      // Without all its listeners the hold can't continue, even with strict off.
+      interrupted(error, LISTENER_HOOK);
     }
-    return true;
+    if (!settled) return true;
+    socket.removeListener(event, listener);
+    return false;
   }
 
   /**
@@ -576,7 +617,7 @@ function hold(server: net.Server, state: State, socket: net.Socket, listed: bool
   }
 
   function received(): Buffer {
-    return store.subarray(0, have);
+    return have === store.length ? store : store.subarray(0, have);
   }
 
   function decision(): Decision {
@@ -609,12 +650,19 @@ function hold(server: net.Server, state: State, socket: net.Socket, listed: bool
   function pull(): boolean {
     for (;;) {
       const n = socket.readableLength;
-      let want = !listed ? (have === 0 ? 1 : 0) : decision().kind === 'more' ? needed(received()) : 0;
-      if (n === 0 || want === 0 || settled) return true;
+      if (n === 0 || settled) return true;
+      if (have > 0 && (!listed || decision().kind !== 'more')) return true;
       // A read of more than the highWaterMark raises it, which a mark of 0 can't escape: the first read raises it to 1.
       const most = Math.max(socket.readableHighWaterMark, 1);
-      if (waiting && listed && n <= most && socket.listenerCount('data') === 0) want = n;
-      const chunk: unknown = socket.read(Math.min(want, n, most));
+      const whole = waiting && listed && n <= most && socket.listenerCount('data') === 0;
+      const want = whole ? n : needed(received());
+      let chunk: unknown;
+      try {
+        chunk = socket.read(Math.min(want, n, most));
+      } catch (error) {
+        // A 'data' listener can throw after Node consumed the bytes but before read() returned them.
+        interrupted(error, READ_FAILED);
+      }
       if (chunk === null) return true;
       if (!Buffer.isBuffer(chunk)) {
         reject('unsupported', DECODES);
@@ -691,11 +739,21 @@ function hold(server: net.Server, state: State, socket: net.Socket, listed: bool
   function discard(): void {
     const unlink = state.secure ? unlinkTls(socket) : undefined;
     letGo(socket, () => {
-      unlink?.();
-      socket.removeListener('readable', onReadable);
-      socket.removeListener('end', onEnd);
-      socket.removeListener('close', onClose);
-      socket.removeListener('error', onError);
+      let failure: { thrown: unknown } | undefined;
+      for (const remove of [
+        unlink,
+        () => socket.removeListener('readable', onReadable),
+        () => socket.removeListener('end', onEnd),
+        () => socket.removeListener('close', onClose),
+        () => socket.removeListener('error', onError),
+      ]) {
+        try {
+          remove?.();
+        } catch (thrown) {
+          failure ??= { thrown };
+        }
+      }
+      if (failure) throw failure.thrown;
     });
   }
 
@@ -710,6 +768,12 @@ function hold(server: net.Server, state: State, socket: net.Socket, listed: bool
 
   function dropped(reason: ProxyProtocolDropReason): void {
     resource.runInAsyncScope(state.originalEmit, server, 'proxyProtocolDrop', reason, socket);
+  }
+
+  // A failed read or listener setup leaves no way to continue, even to collect more bytes for the error.
+  function interrupted(error: unknown, message: string): never {
+    if (claim()) refuse(new ProtocolError('unsupported', message, received()), { thrown: error });
+    throw error;
   }
 
   function reject(code: ProtocolErrorCode, message: string): void {
@@ -733,12 +797,14 @@ function hold(server: net.Server, state: State, socket: net.Socket, listed: bool
     }
   }
 
-  function refuse(error: ProtocolError): void {
+  function refuse(error: ProtocolError, failure?: { thrown: unknown }): void {
     try {
       discard();
-    } finally {
-      resource.runInAsyncScope(state.originalEmit, server, 'proxyProtocolError', error, socket);
+    } catch (thrown) {
+      failure ??= { thrown };
     }
+    resource.runInAsyncScope(state.originalEmit, server, 'proxyProtocolError', error, socket);
+    if (failure) throw failure.thrown;
   }
 
   // For the server's close() or closeAllConnections(). The drop is queued before the destroy, which can queue the
@@ -755,12 +821,21 @@ function hold(server: net.Server, state: State, socket: net.Socket, listed: bool
     // before a stream's hooks can run and push its end, which would judge it again
     decided = true;
     if (!shared(socket)) return reject('unsupported', UNSHARED);
-    if (state.secure) {
-      // so that its TLSSocket is read as well
-      remember(state, socket, header !== undefined);
-      // its hooks may have settled it
-      if (settled) return;
+    if (!state.secure) return prepare(after, header);
+    // so that its TLSSocket is read as well
+    let linkable;
+    try {
+      linkable = remember(state, socket, header !== undefined);
+    } catch (error) {
+      interrupted(error, LISTENER_HOOK);
     }
+    if (!linkable) return reject('unsupported', UNLINKED);
+    // The swept sockets' hooks may have settled this one, or thrown before it was handed on.
+    if (!settled) prepare(after, header);
+    if (linkable !== true) throw linkable.thrown;
+  }
+
+  function prepare(after: Buffer, header?: ProxyHeader): void {
     if (header !== undefined && !fits(socket, header, options.overrideRemote)) return reject('unsupported', shared(socket) ? UNSUPPORTED : UNSHARED);
     found = header;
     rest = after;
@@ -851,7 +926,8 @@ function hold(server: net.Server, state: State, socket: net.Socket, listed: bool
       // Without the library the end, had it come with the header, would be emitted to the app.
       if (socket.readableLength === 0) socket.read(0);
     } finally {
-      resource.runInAsyncScope(state.originalEmit, server, ...args);
+      if (args === undefined) resource.runInAsyncScope(state.originalEmit, server, 'connection', socket);
+      else resource.runInAsyncScope(state.originalEmit, server, ...args);
     }
   }
 }

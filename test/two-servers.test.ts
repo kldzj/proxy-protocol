@@ -1,16 +1,18 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { cpSync, mkdtempSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Duplex } from 'node:stream';
+import { Duplex, duplexPair } from 'node:stream';
 import { after, test } from 'node:test';
 import tls from 'node:tls';
+import { inspectState } from '../src/attach';
 import * as library from '../src/index';
 import { v1 } from './encode';
-import { bounded, close, LISTED, listen, request, runNode, send, turns, V1_HEADER, VISITOR } from './helpers';
-import { CERT, KEY } from './tls-helpers';
+import { bounded, close, HOST, LISTED, listen, readAll, request, runNode, send, turns, until, V1_HEADER, VISITOR } from './helpers';
+import { CERT, HAS_TLS_SOCKET, KEY, parsed } from './tls-helpers';
 
 // One socket emitted into two attached servers: the one it reaches first holds it, and the other leaves it alone, even
 // in a copy of the library of its own.
@@ -20,6 +22,7 @@ type Library = typeof library;
 const dir = mkdtempSync(join(tmpdir(), 'proxy-protocol-copies-'));
 cpSync(join(__dirname, '..', '..', 'dist'), dir, { recursive: true });
 const copy = require(join(dir, 'index.js')) as Library;
+const inspectCopy = (require(join(dir, 'attach.js')) as typeof import('../src/attach')).inspectState;
 after(() => rmSync(dir, { recursive: true, force: true }));
 
 const COPIES: [string, Library, Library][] = [
@@ -248,6 +251,201 @@ test('a stream held by one attached server and emitted into a second, a net or T
   }
   assert.deepEqual(results, Object.fromEntries(Object.keys(results).map((name) => [name, 'first handed | open'])));
   assert.equal(Object.keys(results).length, COPIES.length * 2 * 2);
+});
+
+test('a TLS socket passed to another attached server during the handshake already carries what the first read', async () => {
+  for (const [copies, first, second] of COPIES) {
+    for (const callback of ['SNI', 'ALPN', 'PSK']) {
+      for (const header of [true, false]) {
+        const name = `${copies}, ${callback}, header ${header}`;
+        const seen: unknown[] = [];
+        const view = (by: Library, socket: net.Socket) => [socket.remoteAddress, socket.remotePort, by.proxyHeader(socket)];
+        const inner = second.attach(net.createServer((socket) => seen.push(view(second, socket))), { from: LISTED });
+        const pass = (socket: tls.TLSSocket) => {
+          inner.emit('connection', socket);
+          seen.push('returned');
+        };
+        const server: tls.TlsOptions = { key: KEY, cert: CERT };
+        const client: tls.ConnectionOptions = { ca: CERT, servername: 'localhost' };
+        if (callback === 'SNI') {
+          server.SNICallback = function (this: tls.TLSSocket, _servername, done) {
+            pass(this);
+            // After the handoff the original server no longer needs this property to release its TCP link.
+            if (header) (this as { socket?: unknown }).socket = null;
+            done(null);
+          };
+        } else if (callback === 'ALPN') {
+          server.ALPNCallback = function (this: tls.TLSSocket, { protocols }) {
+            pass(this);
+            return protocols[0];
+          };
+          client.ALPNProtocols = ['http/1.1'];
+        } else {
+          const psk = randomBytes(32);
+          server.maxVersion = client.maxVersion = 'TLSv1.2';
+          server.ciphers = client.ciphers = 'PSK-AES128-GCM-SHA256';
+          server.pskCallback = (socket) => {
+            pass(socket);
+            return psk;
+          };
+          client.pskCallback = () => ({ identity: 'test', psk });
+          // With PSK the server sends no certificate to check the hostname against.
+          client.checkServerIdentity = () => undefined;
+        }
+        const outer = first.attach(tls.createServer(server), { from: LISTED, strict: header });
+        const inspect = first === library ? inspectState : inspectCopy;
+        outer.on('secureConnection', (socket) => {
+          seen.push(view(first, socket), inspect(outer)?.links);
+          socket.end('ok');
+        });
+        try {
+          const { socket } = await send(await listen(outer), header ? [V1_HEADER] : []);
+          const expected = header ? [VISITOR.address, VISITOR.port, parsed(V1_HEADER)] : [HOST, socket.localPort, undefined];
+          const secure = tls.connect({ ...client, socket });
+          const answer = await bounded(readAll(secure), 5_000, name);
+          assert.equal(answer.toString(), 'ok', name);
+          assert.deepEqual(seen, [expected, 'returned', expected, 0], name);
+        } finally {
+          await close(outer);
+          await close(inner);
+        }
+      }
+    }
+  }
+});
+
+for (const header of [true, false]) {
+  test(`a TLS handoff during the handshake over an injected stream needs tlsSocket.socket, ${header ? 'with a header' : 'unlisted and unread'}`, async () => {
+    const options = header ? { from: 'anywhere' as const } : { from: LISTED, strict: false };
+    const seen: unknown[] = [];
+    const inner = copy.attach(net.createServer((socket) => seen.push(copy.proxyHeader(socket))), options);
+    inner.on('proxyProtocolError', (error: library.ProtocolError) => seen.push(error.code));
+    const outer = library.attach(tls.createServer({
+      key: KEY,
+      cert: CERT,
+      SNICallback(this: tls.TLSSocket, _servername, done) {
+        inner.emit('connection', this);
+        if (header) (this as { socket?: unknown }).socket = null;
+        done(null);
+      },
+    }, (socket) => {
+      seen.push(inspectState(outer)?.links);
+      socket.end('ok');
+    }), options);
+    const [client, raw] = duplexPair();
+    outer.emit('connection', raw);
+    if (header) client.write(V1_HEADER);
+    const secure = tls.connect({ socket: client, servername: 'localhost', ca: CERT });
+    try {
+      if (HAS_TLS_SOCKET) {
+        assert.equal((await bounded(readAll(secure), 5_000, 'the TLS response')).toString(), 'ok');
+        assert.deepEqual(seen, [header ? parsed(V1_HEADER) : undefined, 0]);
+      } else {
+        secure.on('error', () => {});
+        await until(() => seen.length > 0);
+        assert.deepEqual(seen, ['unsupported']);
+      }
+      assert.deepEqual(inspectCopy(inner), { pending: 0, links: 0 });
+    } finally {
+      secure.destroy();
+      client.destroy();
+      raw.destroy();
+      await close(outer);
+      await close(inner);
+    }
+  });
+}
+
+for (const when of ['before', 'after']) {
+  test(`a change to tlsSocket.socket ${when} a handoff leaves the other connection's link alone`, async () => {
+    const seen: unknown[] = [];
+    let waiting: net.Socket;
+    const inner = copy.attach(net.createServer((socket) => seen.push(copy.proxyHeader(socket))), { from: LISTED });
+    const outer = library.attach(tls.createServer({
+      key: KEY,
+      cert: CERT,
+      SNICallback(this: tls.TLSSocket, _servername, done) {
+        if (when === 'before') (this as { socket?: unknown }).socket = waiting;
+        inner.emit('connection', this);
+        if (when === 'after') (this as { socket?: unknown }).socket = waiting;
+        done(null);
+      },
+    }, (socket) => socket.end('ok')), { from: LISTED });
+    outer.once('connection', (raw: net.Socket) => { waiting = raw; });
+    try {
+      const port = await listen(outer);
+      const other = await send(port, [SECOND]);
+      await until(() => waiting !== undefined);
+      const first = await send(port, [V1_HEADER]);
+      for (const { socket } of [first, other]) {
+        const secure = tls.connect({ socket, servername: 'localhost', ca: CERT });
+        assert.equal((await bounded(readAll(secure), 5_000, 'the TLS response')).toString(), 'ok');
+        assert.equal(inspectState(outer)?.links, socket === first.socket ? 1 : 0);
+      }
+      assert.deepEqual(seen, [parsed(V1_HEADER), parsed(SECOND)]);
+    } finally {
+      await close(outer);
+      await close(inner);
+    }
+  });
+}
+
+test("a raw socket's cleanup hook sees the final TLS handoff, even across copies", async () => {
+  for (const [fixed, throwing] of [[false, false], [false, true], [true, false], [true, true]] as const) {
+    const failure = new Error('removing the close listener');
+    const seen: string[] = [];
+    const receiver = copy.attach(net.createServer(), { from: LISTED });
+    receiver.once('connection', (socket) => seen.push(`received ${socket.remoteAddress}`));
+    const other = library.attach(net.createServer((socket) => seen.push(`hook ${socket.remoteAddress}`)), { from: LISTED });
+    let raw: net.Socket;
+    const outer = library.attach(tls.createServer({
+      key: KEY,
+      cert: CERT,
+      SNICallback(this: tls.TLSSocket, _servername, done) {
+        if (fixed) Object.defineProperty(this, 'remotePort', { value: 1 });
+        const onRemove = (event: string | symbol) => {
+          if (event !== 'close') return;
+          raw.removeListener('removeListener', onRemove);
+          other.emit('connection', this);
+          seen.push(`pending ${inspectState(other)?.pending}`);
+          if (throwing) throw failure;
+        };
+        raw.on('removeListener', onRemove);
+        if (throwing) {
+          assert.throws(() => receiver.emit('connection', this), (error) => error === failure);
+          seen.push(`destroyed ${this.destroyed}`);
+          if (fixed && !this.destroyed) this.destroy();
+        } else {
+          seen.push(`emit ${receiver.emit('connection', this)}`);
+        }
+        done(null);
+      },
+    }), { from: LISTED });
+    outer.on('connection', (socket: net.Socket) => { raw = socket; });
+    outer.on('secureConnection', (socket: tls.TLSSocket) => socket.end('ok'));
+    outer.on('tlsClientError', () => seen.push('tlsClientError'));
+    for (const server of [outer, receiver, other]) {
+      server.on('proxyProtocolError', (error: library.ProtocolError) => seen.push(error.code));
+      server.on('proxyProtocolDrop', (reason: string) => seen.push(reason));
+    }
+    try {
+      const { socket } = await send(await listen(outer), [V1_HEADER]);
+      const secure = tls.connect({ socket, servername: 'localhost', ca: CERT });
+      secure.on('error', () => {});
+      secure.resume();
+      await bounded(new Promise<void>((resolve) => secure.once('close', () => resolve())), 5_000, 'the TLS connection');
+      await turns();
+      const accepted = [`received ${VISITOR.address}`, `hook ${VISITOR.address}`, 'pending 0', throwing ? 'destroyed false' : 'emit true'];
+      const refused = ['pending 0', 'unsupported', throwing ? 'destroyed true' : 'emit true'];
+      assert.deepEqual(seen.sort(), (fixed ? refused : accepted).sort());
+      assert.equal(receiver.listenerCount('connection'), fixed ? 1 : 0);
+      assert.deepEqual(inspectState(outer), { pending: 0, links: 0 });
+    } finally {
+      await close(outer);
+      await close(receiver);
+      await close(other);
+    }
+  }
 });
 
 // in a process of its own, as each changes the global scope

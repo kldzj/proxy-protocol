@@ -321,9 +321,12 @@ certificate, and `certVerified` is only true when one was sent.
 ## Errors
 
 When the library rejects a connection, the server emits `'proxyProtocolError'` with a `ProtocolError` and the socket.
-The socket is already destroyed. Its `remoteAddress` is still the peer's, for your logs, unless code in the TLS
-handshake sealed the socket before Node.js read the address. Rejecting a connection never emits `'error'` on its socket
-and never throws, with or without a `'proxyProtocolError'` listener.
+The socket is already destroyed. Its `remoteAddress` normally gives you the peer's address for your logs. A socket
+forwarded by another attached server keeps any visitor address that server already applied. The address can be
+unavailable if the raw or TLS socket was sealed before Node.js read it.
+
+The library rejects connections without throwing or emitting `'error'` on the socket, with or without a
+`'proxyProtocolError'` listener. Exceptions from your own listeners and stream hooks still propagate.
 
 ```ts
 import type { Socket } from 'node:net';
@@ -361,6 +364,10 @@ These are the causes, with what to do about each.
 | Other code read from a stream that doesn't count the bytes it holds, such as a `PassThrough`, before the library read the header ([Sockets passed in](#sockets-passed-in-with-emitconnection)). | Pass the stream in before reading from it, and leave it alone until your code has it. |
 | The socket comes from the `'upgrade'` or `'connect'` event of an `http` server without the library, whose parser read the request from it ([Sockets passed in](#sockets-passed-in-with-emitconnection)). | Attach that `http` server too, or pass such sockets only to servers without the library. |
 | On a TLS server, code that ran during the handshake, such as an `SNICallback`, fixed one of the TLS socket's address properties. | Change a TLS socket's properties only once your code has it. |
+| Node.js couldn't read the addresses of a raw or TLS socket sealed before it reached the app. | Pass the socket to the TLS server before sealing it, and leave the TLS socket extensible during the handshake. |
+| A stream hook threw while the library was setting up the connection. | Check the stream's `'newListener'` and `'removeListener'` hooks. The original exception still propagates. |
+| The stream threw while the library was reading the header. | Check its `read()` method and `'data'` listeners. The original exception still propagates. |
+| A TLS socket was passed on during the handshake and the receiving server couldn't link it to the connection under it. | Pass it on from the TLS server's `'secureConnection'` listener. |
 | A TLS socket was made over a socket that an attached server still holds for its header ([One header per connection](#one-header-per-connection)). | Make the TLS socket once your code has the socket from that server. |
 | The global scope takes no new properties, as under SES lockdown, so each copy of the library marks the sockets it reads on the socket itself, and this stream can't take the mark. | Pass in a stream the library can add properties to. |
 
@@ -450,10 +457,10 @@ headers only from listed peers.
 
 ### Code that sees the proxy's address
 
-The `blockList` option of `net.createServer()`, `server.maxConnections` and its `'drop'` event, the `net.server.socket`
-diagnostics channel, and TLS callbacks that receive the socket during the handshake, such as `pskCallback`, all take
-effect before the visitor's address is on the socket. They see the load balancer's address, so block visitors in your
-own code after the header, rather than with `blockList`.
+The `blockList` option of `net.createServer()`, `server.maxConnections` and its `'drop'` event, and the `net.server.socket`
+diagnostics channel all take effect before the visitor's address is on the socket. They see the load balancer's
+address, so block visitors in your own code after the header. TLS callbacks such as `pskCallback` also see the load
+balancer's address until the TLS socket reaches the server or a callback passes it to another attached server.
 
 ### What your code sees of a connection
 
@@ -499,10 +506,20 @@ to leaves it alone. Its listeners don't get the socket, and it emits no event fo
 A socket that another attached server has read keeps that server's header, and this server's `from` and `strict` don't
 apply to it. The same goes for the TLS sockets of an attached `tls`, `https` or secure `http2` server that your code
 passes on to another server, as ALPN or SNI routing does, since they count as read when the TCP socket under them was.
+On TCP this also works when a handshake callback such as `SNICallback` passes the socket on. The receiving server
+gets the header as soon as it gets the socket. Later callbacks see the same socket with the header applied.
+Leave `tlsSocket.socket` as Node.js set it, especially on streams without TCP addresses.
+
 Copies of the library that share one global scope, such as two versions in node_modules, share this state. A copy
 loaded in a `vm` context has that context's global scope, and shares nothing with copies outside it. Processes share
 nothing either, so a socket moved to another process is read again there, as with
 [sticky sessions](#sockets-passed-in-with-emitconnection).
+
+On Node.js before 26.14, wait for `'secureConnection'` to pass on a TLS socket over a Unix socket, named pipe or
+injected stream without TCP endpoints. If the global scope takes no new properties, also wait when passing a socket
+between copies or when the first server let an unlisted peer through unread with `strict: false`. During the handshake
+the receiving server can't identify the connection in these cases and closes it as `unsupported`. For routing during
+the handshake on TCP, use 2.0.0-rc.1 or later on both servers.
 
 On Node.js 26.14 and later, any TLS socket over a socket that was read counts as read, such as one from a TLS server
 without the library or one your code makes for STARTTLS. An attached server you pass it to gives it the header of the
@@ -580,9 +597,7 @@ These are the differences from the same code without the library.
 The library guards against what arrives over the network, and against code that passes sockets in the way Node.js
 documents. Code that has a socket can always make the library read what it wants, for example by putting back a header
 of its own with `unshift()`. Some things such code might do aren't supported and can let a visitor choose its address.
-Writing the internal fields Node.js keeps on a socket, such as `_peername`, is one. Giving a stream your code passes in
-the addresses and ports of another open connection is another. On Node.js before 26.14, so is passing a TLS socket to
-another server before its `'secureConnection'` event, as code in an `SNICallback` might.
+One example is writing the internal fields Node.js keeps on a socket, such as `_peername`.
 
 ### TLS servers on Node.js before 26.14
 
@@ -595,8 +610,9 @@ library matches them by their addresses and ports. That leaves two gaps, which N
 - If the server's connections have no remote address, its TLS sockets carry nothing from the header. Their
   `remoteAddress` is `undefined`, `proxyHeader()` returns `undefined` for them, and none of the 1.x properties is set.
   That's the case on a Unix socket or a named pipe, and for streams that aren't network sockets, passed in with
-  `server.emit('connection', stream)`. Such TLS sockets still count as read, so another attached server they are passed
-  on to reads no header from inside TLS. The first time a TLS socket goes without its header this way, the library
+  `server.emit('connection', stream)`, even if your code gave the stream address and port properties. Such TLS sockets
+  still count as read once the handshake completes, so another attached server they are passed on to reads no header
+  from inside TLS. The first time a TLS socket goes without its header this way, the library
   warns once for the process, with the code `KLDZJ_PROXY_PROTOCOL_TLS_PIPE`. It can't tell which connection a TLS
   socket belongs to, so it warns when one arrives while a connection without addresses that sent a header is still
   open. That TLS socket may have had no header itself, in which case the warning comes early.

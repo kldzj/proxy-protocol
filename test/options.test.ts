@@ -24,6 +24,28 @@ test('a CIDR range matches IPv4 peers, mapped peers and nothing else', () => {
   assert.equal(r.trusts('not an address'), false);
 });
 
+test("repeated peers are checked against each server's own list, even after many other peers", () => {
+  const first = attach({ from: '10.0.0.0/8' });
+  const second = attach({ from: '192.0.2.0/24' });
+  const check = () => {
+    for (const peer of ['10.0.0.1', '::ffff:10.0.0.1']) {
+      assert.equal(first.trusts(peer), true);
+      assert.equal(second.trusts(peer), false);
+    }
+    assert.equal(first.trusts('192.0.2.1'), false);
+    assert.equal(second.trusts('192.0.2.1'), true);
+    assert.equal(first.trusts(undefined), false);
+  };
+  check();
+  check();
+  for (let i = 0; i < 2048; i++) {
+    const peer = `10.0.${i >> 8}.${i & 255}`;
+    assert.equal(first.trusts(peer), true);
+    assert.equal(second.trusts(peer), false);
+  }
+  check();
+});
+
 test('a list mixes IPv6 ranges and single addresses', () => {
   const r = attach({ from: ['2001:db8::/32', '::1', '192.0.2.7'] });
   assert.equal(r.trusts('2001:db8::5'), true);

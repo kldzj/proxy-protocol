@@ -229,28 +229,48 @@ for (const kind of KINDS) {
   test(`${kind}: a TLS socket an SNICallback sealed or made non-extensible is closed as unsupported, and nothing throws`, async () => {
     const uncaught = watchUncaught();
     try {
-      for (const how of ['seal', 'preventExtensions'] as const) {
-        const s = await serveTls(kind, { from: LISTED }, {
+      // Even if there are no visitor addresses to copy, Node's own getters must still work.
+      for (const [how, header, early] of [
+        ['seal', V1_HEADER, false],
+        ['preventExtensions', V1_HEADER, false],
+        ['seal', v1('UNKNOWN'), false],
+        ['seal', v1('UNKNOWN'), true],
+        ['preventExtensions', v2({ command: 'local' }), false],
+        ['seal', EMPTY, false],
+        ['preventExtensions', EMPTY, true],
+      ] as const) {
+        const errors: string[] = [];
+        const receiver = attach(net.createServer(() => errors.push('handed on')), { from: LISTED });
+        const s = await serveTls(kind, { from: LISTED, strict: header.length > 0 }, {
           secure: {
             SNICallback(this: object, _servername: string, done: (error: Error | null) => void) {
               Object[how](this);
+              if (early) receiver.emit('connection', this);
               done(null);
             },
           },
         });
-        const errors: string[] = [];
-        s.server.on('proxyProtocolError', (error: { code: string }, socket: net.Socket) => errors.push(`${error.code} ${socket instanceof tls.TLSSocket ? 'TLS socket' : 'other'}`));
+        for (const server of [s.server, receiver]) {
+          server.on('proxyProtocolError', (error: { code: string }, socket: net.Socket) =>
+            errors.push(`${server === receiver ? 'receiver' : 'server'} ${error.code} ${socket instanceof tls.TLSSocket ? 'TLS socket' : 'other'}`),
+          );
+        }
         try {
-          const outcome = await exchange(s, [], V1_HEADER).then(
+          const outcome = await exchange(s, [], header).then(
             () => 'served',
             () => 'failed',
           );
           await until(() => errors.length > 0);
-          assert.deepEqual([outcome, errors, s.seen, s.clientErrors], ['failed', ['unsupported TLS socket'], [], []], how);
+          await settled(s);
+          const expected = `${early ? 'receiver' : 'server'} unsupported TLS socket`;
+          assert.deepEqual([outcome, errors, s.seen, s.clientErrors], ['failed', [expected], [], []], how);
+          // Check before closing either server, as shutdown would sweep any abandoned link.
+          assert.deepEqual(inspectState(s.server), { pending: 0, links: 0 }, how);
+          assert.deepEqual(inspectState(receiver), { pending: 0, links: 0 }, how);
         } finally {
           await s.close();
+          receiver.close();
         }
-        assert.deepEqual(inspectState(s.server), { pending: 0, links: 0 }, how);
       }
       assert.deepEqual(uncaught.list, []);
     } finally {
@@ -695,6 +715,8 @@ interface ChainRow {
   first: 'v1' | 'local' | 'unknown';
   /** whether code in front gives each raw socket a remoteAddress of its own, so Node.js reads none of its addresses */
   own?: boolean;
+  /** the unattached front passes the socket straight to the TLS server */
+  direct?: boolean;
   /** what the app of the attached server between does to each raw socket as it passes it on */
   pass: 'proxy' | 'seal' | 'preventExtensions';
   /** whether the server between is an http server that passes on the sockets of CONNECT requests */
@@ -760,12 +782,12 @@ async function chainInChild(kinds: readonly TlsKind[], rows: Record<string, Chai
         });
       });
     }
-    async function row(kind, { first, own, pass, connect, strict = true }) {
+    async function row(kind, { first, own, pass, connect, direct, strict = true }) {
       const seen = [];
       const inner = attach(http.createServer((req, res) => res.end()), { from: '127.0.0.1' });
       inner.on('proxyProtocolError', (e) => seen.push('inner ' + e.code));
       inner.on('connection', (s) => seen.push('inner got ' + s.remoteAddress + ' ' + proxyHeader(s)?.source?.address));
-      const outer = attach(KINDS[kind]({ key, cert }), { from: '10.0.0.0/8', strict });
+      const outer = attach(KINDS[kind]({ key, cert }), { from: direct ? '127.0.0.1' : '10.0.0.0/8', strict });
       outer.removeAllListeners('secureConnection');
       outer.on('secureConnection', (s) => inner.emit('connection', s));
       outer.on('proxyProtocolError', (e) => seen.push('outer ' + e.code));
@@ -777,7 +799,8 @@ async function chainInChild(kinds: readonly TlsKind[], rows: Record<string, Chai
       const front = net.createServer((raw) => {
         raw.on('error', () => {});
         if (own) Object.defineProperty(raw, 'remoteAddress', { value: '127.0.0.1', configurable: true });
-        reader.emit('connection', raw);
+        if (direct) outer.emit('connection', PASS[pass](raw));
+        else reader.emit('connection', raw);
       });
       await new Promise((resolve) => front.listen(0, '127.0.0.1', resolve));
       const outcome = await client(front.address().port, FIRST[first], connect);
@@ -817,10 +840,11 @@ test('a Proxy around a socket another attached server read is closed as unsuppor
   }
 });
 
-// Before Node.js 26.14 only the 4-tuple links a TLS socket to the socket under it, and Node.js reports none for a socket
-// sealed before it read the addresses.
-test('a socket another attached server read, sealed before Node.js read its addresses, is closed as unsupported by a TLS server where nothing else links its TLS socket', async () => {
+// A TLS server needs the addresses even on Node.js 26.14, as code in the handshake can replace tlsSocket.socket.
+test('a socket sealed before Node.js read its addresses is closed as unsupported by a TLS server', async () => {
   const rows: Record<string, ChainRow> = {
+    'direct, sealed': { first: 'unknown', pass: 'seal', direct: true },
+    'direct with its own remoteAddress, sealed': { first: 'unknown', pass: 'seal', direct: true, own: true },
     'v2 LOCAL, sealed': { first: 'local', own: true, pass: 'seal' },
     'v1 UNKNOWN, sealed': { first: 'unknown', own: true, pass: 'seal' },
     'v1 UNKNOWN, made to take no new properties': { first: 'unknown', own: true, pass: 'preventExtensions' },
@@ -828,15 +852,19 @@ test('a socket another attached server read, sealed before Node.js read its addr
     'v1 with addresses, sealed': { first: 'v1', own: true, pass: 'seal' },
     'v2 LOCAL, sealed, with no remoteAddress of its own': { first: 'local', pass: 'seal' },
   };
-  const unlinked = HAS_TLS_SOCKET ? 'inner got 127.0.0.1 undefined, 400' : 'outer unsupported, closed';
+  const unlinked = 'outer unsupported, closed';
   const expected: Record<string, string> = {
+    'direct, sealed': unlinked,
+    'direct with its own remoteAddress, sealed': unlinked,
     'v2 LOCAL, sealed': unlinked,
     'v1 UNKNOWN, sealed': unlinked,
     'v1 UNKNOWN, made to take no new properties': unlinked,
     'v1 with addresses, sealed': 'inner got 203.0.113.9 203.0.113.9, 400',
     'v2 LOCAL, sealed, with no remoteAddress of its own': 'inner got 127.0.0.1 undefined, 400',
   };
-  assert.deepEqual(await chainInChild(KINDS, rows), everyRow(KINDS, rows, (row) => expected[row]!));
+  for (const alone of [false, true]) {
+    assert.deepEqual(await chainInChild(KINDS, rows, alone), everyRow(KINDS, rows, (row) => expected[row]!));
+  }
 });
 
 // Node.js sets tlsSocket.socket from 26.14, and code in the handshake can set it on any version.

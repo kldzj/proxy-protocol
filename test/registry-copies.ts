@@ -98,6 +98,40 @@ async function overTls(outer: Library, inner: Library, second: boolean): Promise
   }
 }
 
+/** Routing during the handshake when the two copies cannot share a global registry. */
+async function earlyTls(outer: Library, inner: Library, mode: 'direct' | 'replace' | 'sealed' | 'unlisted'): Promise<string> {
+  const seen: string[] = [];
+  const { inspectState } = require(join(dirs.find((dir) => load(dir) === outer)!, 'attach.js')) as typeof import('../src/attach');
+  const options = mode === 'unlisted' ? { from: '10.0.0.1', strict: false } : { from: '127.0.0.1' };
+  const target = inner.attach(net.createServer((socket) => seen.push(source(inner.proxyHeader(socket)) ?? 'unread')), options);
+  target.on('proxyProtocolError', (error: { code: string }) => seen.push(error.code));
+  const front = outer.attach(tls.createServer({
+    key: KEY_PEM,
+    cert: CERT,
+    SNICallback(this: tls.TLSSocket, _servername, done) {
+      if (mode === 'replace') (this as { socket?: unknown }).socket = {};
+      target.emit('connection', this);
+      done(null);
+    },
+  }, (socket) => {
+    seen.push(`links ${inspectState(front)?.links}`);
+    socket.end();
+  }), options);
+  const reader = mode === 'sealed' ? outer.attach(net.createServer((raw) => front.emit('connection', Object.seal(raw))), options) : undefined;
+  try {
+    const client = await connect(await listen(reader ?? front));
+    if (mode !== 'unlisted') client.write(line(VISITOR));
+    const secure = tls.connect({ socket: client, servername: 'localhost', ca: CERT });
+    secure.on('error', () => {});
+    secure.resume();
+    await new Promise((resolve) => secure.once('close', resolve));
+    return seen.join(', ');
+  } finally {
+    reader?.close();
+    closeAll(front, target);
+  }
+}
+
 /** A socket that one copy's server still holds, passed to another copy's server as well, which leaves it alone. */
 async function heldByOther(holder: Library, other: Library): Promise<string> {
   const outcomes: string[] = [];
@@ -136,6 +170,34 @@ async function heldByOther(holder: Library, other: Library): Promise<string> {
   }
 }
 
+/** Neither the global nor the TLS wrapper can take a mark. Both copies can still see the raw socket. */
+async function sealedWrapper(one: Library, two: Library): Promise<string> {
+  const outcomes: string[] = [];
+  const reader = one.attach(net.createServer(), { from: 'anywhere' });
+  const raw = new Duplex({ read() {} });
+  raw.push(line(VISITOR));
+  const handed = once(reader, 'connection');
+  reader.emit('connection', raw);
+  await handed;
+  const wrapper = Object.assign(new Duplex({ read() {} }), { encrypted: true, socket: Object.seal(raw) });
+  wrapper.on('error', () => {});
+  wrapper.on('close', () => {});
+  Object.seal(wrapper);
+  for (const [name, library] of [['one', one], ['two', two]] as const) {
+    const target = library.attach(net.createServer(() => outcomes.push(name)), { from: 'anywhere' });
+    target.on('proxyProtocolError', (error: { code: string }) => outcomes.push(`${name} ${error.code}`));
+    target.on('proxyProtocolDrop', (reason: string) => outcomes.push(`${name} ${reason}`));
+    target.emit('connection', wrapper);
+    target.close();
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  if (wrapper.destroyed) outcomes.push('destroyed');
+  wrapper.destroy();
+  raw.destroy();
+  reader.close();
+  return outcomes.join(', ');
+}
+
 async function frozen(): Promise<unknown> {
   Object.preventExtensions(globalThis);
   const [one, two] = dirs.map(load) as [Library, Library];
@@ -144,10 +206,15 @@ async function frozen(): Promise<unknown> {
     result[`${name}: second header`] = await secondHeader(outer, inner);
     result[`${name}: over TLS`] = await overTls(outer, inner, false);
     result[`${name}: second header over TLS`] = await overTls(outer, inner, true);
+    result[`${name}: during TLS`] = await earlyTls(outer, inner, 'direct');
+    result[`${name}: during TLS with a replaced parent`] = await earlyTls(outer, inner, 'replace');
+    result[`${name}: during TLS with a sealed parent`] = await earlyTls(outer, inner, 'sealed');
   }
+  result['during TLS, same copy and unlisted'] = await earlyTls(one, one, 'unlisted');
   const server = one.attach(net.createServer(), { from: 'anywhere' });
   result['attached by the other copy'] = message(() => two.attach(server, { from: 'anywhere' }));
   result['held by the other copy'] = await heldByOther(one, two);
+  result['a sealed TLS wrapper with a read parent'] = await sealedWrapper(one, two);
   // Its read mark could only be kept by this copy, so another copy would read it again.
   const uncaught: unknown[] = [];
   process.on('uncaughtException', (e) => uncaught.push(e));
@@ -228,7 +295,10 @@ async function frozen(): Promise<unknown> {
   return result;
 }
 
-const members = () => ({ read: new WeakSet(), headers: new WeakMap(), peers: new WeakMap(), servers: new WeakMap(), taken: new WeakSet(), warned: new Set() });
+const members = () => ({
+  read: new WeakSet(), headers: new WeakMap(), peers: new WeakMap(), servers: new WeakMap(),
+  taken: new WeakSet(), warned: new Set(), handshakes: new Map(), bySocket: new WeakMap(), refused: new WeakSet(),
+});
 type Members = ReturnType<typeof members>;
 const registry = (values: Record<string, unknown>): object => {
   const made = {};
@@ -273,8 +343,7 @@ async function older(): Promise<unknown> {
     const descriptor = Object.getOwnPropertyDescriptor(made, name);
     return descriptor !== undefined && !descriptor.enumerable && !descriptor.writable && !descriptor.configurable;
   };
-  const added = { taken: (made as { taken?: WeakSet<object> }).taken!, warned: (made as { warned?: Set<string> }).warned! };
-  const result = await shares(library, { read, headers, peers, servers, ...added });
+  const result = await shares(library, made as Members);
   return { ...result, members: Reflect.ownKeys(made).join(), kept: Reflect.ownKeys(made).every((name) => kept(name as string)) };
 }
 

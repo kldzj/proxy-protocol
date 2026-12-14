@@ -26,7 +26,8 @@ const CRC_TLV = 0x03;
 const MORE: Decision = { kind: 'more' };
 const NONE: Decision = { kind: 'none' };
 
-const malformed = (message: string): Decision => ({ kind: 'broken', code: 'malformed', message });
+type Broken = Extract<Decision, { kind: 'broken' }>;
+const malformed = (message: string): Broken => ({ kind: 'broken', code: 'malformed', message });
 
 type Match = 'full' | 'partial' | 'no';
 
@@ -46,7 +47,7 @@ function makeHeader(
   endpoints: { source: Endpoint; destination: Endpoint } | undefined,
   tlvs: readonly Tlv[],
 ): ProxyHeader {
-  return { ...base, ...endpoints, ...decodeTlvs(tlvs), tlvs };
+  return { ...base, ...endpoints, ...(tlvs.length === 0 ? undefined : decodeTlvs(tlvs)), tlvs };
 }
 
 const FALLBACK = 'The PROXY protocol header could not be read.';
@@ -254,7 +255,14 @@ function decideV2(bytes: Uint8Array): Decision {
     return malformed(`The PROXY v2 address block needs ${block} bytes but the header holds ${bodyLength}.`);
   }
 
-  const start = 16 + block;
+  const tlvs = readTlvs(bytes, 16 + block, total);
+  if (!Array.isArray(tlvs)) return tlvs;
+  const live = command === 'proxy' && transport !== 'unspec' ? endpoints(bytes, family, 16) : undefined;
+  return { kind: 'header', header: makeHeader({ version: 2, command, family, transport }, live, tlvs), length: total };
+}
+
+function readTlvs(bytes: Uint8Array, start: number, total: number): Tlv[] | Broken {
+  if (start === total) return [];
   // One copy of the TLVs for every value to view: it holds nothing else, and never the socket's reads.
   const copy = Buffer.allocUnsafeSlow(total - start);
   copy.set(bytes.subarray(start, total));
@@ -279,6 +287,5 @@ function decideV2(bytes: Uint8Array): Decision {
     return { kind: 'broken', code: 'checksum', message: 'The PROXY v2 CRC32C does not match the header.' };
   }
 
-  const live = command === 'proxy' && transport !== 'unspec' ? endpoints(bytes, family, 16) : undefined;
-  return { kind: 'header', header: makeHeader({ version: 2, command, family, transport }, live, tlvs), length: total };
+  return tlvs;
 }

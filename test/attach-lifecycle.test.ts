@@ -913,6 +913,9 @@ test('copies in a global scope that takes no new properties still read a socket 
     [`${name}: second header`]: 'HTTP/1.1 400 Bad Request',
     [`${name}: over TLS`]: `${VISITOR.address} ${VISITOR.address}`,
     [`${name}: second header over TLS`]: 'tlsClientError',
+    [`${name}: during TLS`]: HAS_TLS_SOCKET ? `${VISITOR.address}, links 0` : 'unsupported',
+    [`${name}: during TLS with a replaced parent`]: 'unsupported',
+    [`${name}: during TLS with a sealed parent`]: HAS_TLS_SOCKET ? `${VISITOR.address}, links 0` : 'unsupported',
   });
   const sealed =
     'TypeError: attach(server, options) got a server that is sealed, frozen or takes no new properties, and the library puts its own emit() and close() on the server and marks it as attached. Attach the server before you seal it';
@@ -920,8 +923,10 @@ test('copies in a global scope that takes no new properties still read a socket 
     registry: 'false',
     ...rows('one, then two'),
     ...rows('two, then one'),
+    'during TLS, same copy and unlisted': HAS_TLS_SOCKET ? 'unread, links 0' : 'unsupported',
     'attached by the other copy': 'TypeError: attach(server, options) was already called for this server, call it once per server',
     'held by the other copy': `A app ${VISITOR.address} "hello"`,
+    'a sealed TLS wrapper with a read parent': 'one unsupported, destroyed',
     'a sealed stream with an address': 'error unsupported, destroyed',
     'a sealed stream with no header': 'error unsupported, destroyed',
     'a stream sealed as it is handed on, with an address': 'error unsupported, destroyed',
@@ -951,7 +956,7 @@ test('a registry an earlier version made gets the members added since, and is sh
     read: true,
     taken: true,
     header: VISITOR.address,
-    members: 'read,headers,peers,servers,taken,warned',
+    members: 'read,headers,peers,servers,taken,warned,handshakes,bySocket,refused',
     kept: true,
   });
 });

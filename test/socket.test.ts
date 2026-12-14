@@ -160,6 +160,26 @@ test("the visitor's address and port stay what the header said when the header o
 
 const ADDRESS_PROPERTIES = ['remoteAddress', 'remotePort', 'remoteFamily', 'clientAddress', 'clientPort', 'proxyAddress', 'proxyPort'];
 
+test('an existing writable remoteAddress stays writable and its descriptor is copied to the second socket', () => {
+  const raw = new net.Socket();
+  const copy = new net.Socket();
+  try {
+    Object.defineProperty(raw, 'remoteAddress', { value: '127.0.0.1', writable: true, enumerable: true, configurable: true });
+    assert.equal(applyHeader(raw, tcp4, true), true);
+    assert.equal(copyApplied(raw, copy), true);
+    for (const socket of [raw, copy]) {
+      assert.deepEqual(Object.getOwnPropertyDescriptor(socket, 'remoteAddress'), {
+        value: '203.0.113.7', writable: true, enumerable: false, configurable: true,
+      });
+      assert.equal(Object.getOwnPropertyDescriptor(socket, 'remotePort')?.writable, false);
+      assert.equal(Object.getOwnPropertyDescriptor(socket, 'clientPort')?.writable, true);
+    }
+  } finally {
+    raw.destroy();
+    copy.destroy();
+  }
+});
+
 test("the address properties stay out of Object.keys, like Node.js's own remote getters, on the socket and its copy", async () => {
   for (const overrideRemote of [true, false]) {
     const a = await pair();
@@ -205,6 +225,24 @@ test('copyApplied makes a second socket report the same', async () => {
   } finally {
     a.close();
     b.close();
+  }
+});
+
+test('a failed copy from a sealed socket leaves the peer address on the receiving socket', () => {
+  const raw = new net.Socket();
+  const to = new net.Socket();
+  try {
+    assert.equal(applyHeader(raw, tcp4, true), true);
+    Object.seal(raw);
+    Object.defineProperty(to, 'remoteAddress', { get: () => '127.0.0.1', configurable: true });
+    Object.defineProperty(to, 'remotePort', { value: 1 });
+    const before = new Map(ADDRESS_PROPERTIES.map((name) => [name, Object.getOwnPropertyDescriptor(to, name)]));
+    assert.equal(copyApplied(raw, to), false);
+    assert.equal(to.remoteAddress, '127.0.0.1');
+    for (const [name, descriptor] of before) assert.deepEqual(Object.getOwnPropertyDescriptor(to, name), descriptor, name);
+  } finally {
+    raw.destroy();
+    to.destroy();
   }
 });
 

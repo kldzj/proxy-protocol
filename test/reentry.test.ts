@@ -11,7 +11,7 @@ import { type TestContext, test } from 'node:test';
 import tls from 'node:tls';
 import { attach, inspectState } from '../src/attach';
 import { proxyHeader } from '../src/socket';
-import { bounded, close, HOST, listen, request, runNode, send, turns, until, V1_HEADER, watchUncaught } from './helpers';
+import { bounded, close, HOST, listen, request, runNode, send, turns, until, V1_HEADER, VISITOR, watchUncaught } from './helpers';
 import { CERT, KEY, KINDS, serveTls } from './tls-helpers';
 
 // An app's stream runs its own code inside the library: in its 'newListener' and 'removeListener' hooks, which fire on
@@ -82,6 +82,202 @@ test('a stream destroyed by its hook as the library hands it on is dropped, neve
     }
   }
 });
+
+test('a throwing setup hook ends the hold before the deadline, even when readable registration was deferred', async () => {
+  const result = await runNode(`
+    const net = require('node:net');
+    const { Duplex } = require('node:stream');
+    const { attach } = require('@kldzj/proxy-protocol');
+    const server = attach(net.createServer(), { from: 'anywhere', strict: false, headerTimeout: 10 });
+    const seen = [];
+    process.on('uncaughtException', (e) => seen.push('uncaught ' + e.message));
+    server.on('connection', (s) => seen.push('handed on ' + s.name));
+    server.on('proxyProtocolError', (e, s) => seen.push([s.name, e.code, s.destroyed].join(' ')));
+    server.on('proxyProtocolDrop', (reason, s) => seen.push('drop ' + s.name));
+    for (const name of ['error', 'close', 'end', 'readable', 'deferred']) {
+      const s = new Duplex({ read() {} });
+      s.name = name;
+      if (name === 'deferred') s.pause();
+      let thrown = false;
+      s.on('newListener', (event) => {
+        if (thrown || event !== (name === 'deferred' ? 'readable' : name)) return;
+        thrown = true;
+        throw new Error(name);
+      });
+      try { server.emit('connection', s); } catch (e) { seen.push('threw ' + e.message); }
+    }
+    setTimeout(() => { server.close(); console.log(JSON.stringify(seen.sort())); }, 50);
+  `);
+  assert.equal(result.stderr, '');
+  const events = ['error', 'close', 'end', 'readable'];
+  assert.deepEqual(JSON.parse(result.stdout), [
+    ...events.map((event) => `threw ${event}`), 'uncaught deferred',
+    ...[...events, 'deferred'].map((event) => `${event} unsupported true`),
+  ].sort());
+});
+
+test("a throwing 'data' listener stops the read without handing on a partial stream at the deadline", async () => {
+  for (const buffered of [true, false]) {
+    const server = attach(net.createServer(), { from: 'anywhere', strict: false, headerTimeout: 10 });
+    const stream = new Duplex({ read() {} });
+    const failure = new Error('observing a read');
+    const seen: string[] = [];
+    server.on('connection', () => seen.push('handed on'));
+    server.on('proxyProtocolError', (error: { code: string; received: Buffer }) => seen.push(`${error.code} ${error.received.toString()}`));
+    server.on('proxyProtocolDrop', (reason: string) => seen.push(reason));
+    stream.pause();
+    let reads = 0;
+    stream.on('data', () => {
+      if (++reads === 2) throw failure;
+    });
+    try {
+      if (!buffered) server.emit('connection', stream);
+      // The second read consumes bytes before it throws. No further read should run the listener again.
+      stream.push(buffered ? 'PR' : V1_HEADER);
+      assert.throws(() => buffered ? server.emit('connection', stream) : stream.emit('readable'), (error) => error === failure);
+      assert.deepEqual(inspectState(server), { pending: 0, links: 0 });
+      assert.ok(stream.destroyed);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      assert.deepEqual(seen, ['unsupported P']);
+      assert.equal(reads, 2);
+      assert.deepEqual(stream.eventNames(), ['data']);
+    } finally {
+      stream.destroy();
+      server.close();
+    }
+  }
+});
+
+test("a stream that throws again during cleanup keeps its first error and none of the library's listeners", async () => {
+  for (const setup of [true, false]) {
+    const server = attach(net.createServer(), { from: 'anywhere' });
+    const stream = new Duplex({ read() {} });
+    const seen = outcomes(server);
+    const first = new Error('first');
+    let attempts = 0;
+    stream.on('newListener', (event) => {
+      if (setup && event === 'error') throw ++attempts === 1 ? first : new Error('guard');
+    });
+    stream.on('removeListener', (event) => {
+      if (event === 'readable') throw new Error('cleanup');
+    });
+    try {
+      if (!setup) {
+        stream.pause();
+        stream.on('data', () => { throw first; });
+        server.emit('connection', stream);
+        stream.push(V1_HEADER);
+      }
+      assert.throws(() => setup ? server.emit('connection', stream) : stream.emit('readable'), (error) => error === first);
+      await turns();
+      assert.ok(stream.destroyed);
+      assert.deepEqual(seen, ['error unsupported']);
+      assert.deepEqual(inspectState(server), { pending: 0, links: 0 });
+      assert.deepEqual(stream.eventNames().sort(), setup ? ['newListener', 'removeListener'] : ['data', 'newListener', 'removeListener']);
+    } finally {
+      stream.destroy();
+      server.close();
+    }
+  }
+});
+
+test('a throwing hook as a TLS server adds its link listener leaves no pending socket or link', async () => {
+  for (const forwarded of [false, true]) {
+    const server = attach(tls.createServer(), { from: 'anywhere' });
+    const reader = attach(net.createServer(), { from: 'anywhere' });
+    const stream = new Duplex({ read() {} });
+    const failure = new Error('adding the link listener');
+    const seen = outcomes(server);
+    const addresses: (string | undefined)[] = [];
+    server.on('proxyProtocolError', (_error, socket: net.Socket) => addresses.push(socket.remoteAddress));
+    try {
+      stream.push(V1_HEADER);
+      if (forwarded) reader.emit('connection', stream);
+      let closes = 0;
+      stream.on('newListener', (event) => {
+        // A forwarded stream has no hold listener. The error guard may throw again during cleanup.
+        if (event === 'close' && ++closes === (forwarded ? 1 : 2)) throw failure;
+        if (forwarded && event === 'error') throw new Error('adding the guard');
+      });
+      assert.throws(() => server.emit('connection', stream), (error) => error === failure);
+      await turns();
+      assert.deepEqual(inspectState(server), { pending: 0, links: 0 });
+      assert.ok(stream.destroyed);
+      assert.deepEqual(seen, ['error unsupported']);
+      assert.deepEqual(addresses, [forwarded ? VISITOR.address : undefined]);
+      assert.deepEqual(stream.eventNames(), ['newListener']);
+    } finally {
+      stream.destroy();
+      reader.close();
+      server.close();
+    }
+  }
+});
+
+for (const read of [true, false]) {
+  test(`a previous socket's throwing cleanup hook leaves the next ${read ? 'forwarded' : 'new'} TLS connection intact`, () => {
+    const server = attach(tls.createServer(), { from: 'anywhere' });
+    const reader = attach(net.createServer(), { from: 'anywhere' });
+    const make = () => new Duplex({ emitClose: false, read() {}, write: (_chunk, _encoding, done) => done() });
+    const earlier = make();
+    const raw = make();
+    const failure = new Error('removing an earlier listener');
+    try {
+      earlier.push(V1_HEADER);
+      server.emit('connection', earlier);
+      earlier.destroy();
+      earlier.on('removeListener', (event) => {
+        if (event === 'close') throw failure;
+      });
+      const seen = outcomes(server);
+      raw.push(V1_HEADER);
+      if (read) reader.emit('connection', raw);
+      assert.throws(() => server.emit('connection', raw), (error) => error === failure);
+      assert.ok(!raw.destroyed);
+      assert.deepEqual(seen, ['handed on']);
+      assert.ok(proxyHeader(raw));
+      assert.deepEqual(inspectState(server), { pending: 0, links: 1 });
+    } finally {
+      raw.destroy();
+      earlier.destroy();
+      reader.close();
+      server.close();
+    }
+    assert.deepEqual(inspectState(server), { pending: 0, links: 0 });
+  });
+}
+
+for (const parent of [true, false]) {
+  test(`a previous socket's throwing cleanup hook leaves the current TLS handoff intact ${parent ? 'with' : 'without'} a parent`, () => {
+    const server = attach(tls.createServer(), { from: 'anywhere' });
+    const reader = attach(net.createServer(), { from: 'anywhere' });
+    const earlier = new Duplex({ emitClose: false, read() {}, write: (_chunk, _encoding, done) => done() });
+    const raw = new Duplex({ read() {} });
+    const secure = Object.assign(new net.Socket(), { encrypted: true }, parent ? { socket: raw } : {});
+    const failure = new Error('removing an earlier listener');
+    const seen: unknown[] = [];
+    try {
+      earlier.push(V1_HEADER);
+      server.emit('connection', earlier);
+      earlier.destroy();
+      earlier.on('removeListener', (event) => {
+        if (event === 'close') throw failure;
+      });
+      raw.push(V1_HEADER);
+      reader.emit('connection', raw);
+      server.on('secureConnection', (socket) => seen.push(proxyHeader(socket)));
+      assert.throws(() => server.emit('secureConnection', secure), (error) => error === failure);
+      assert.deepEqual(seen, [parent ? proxyHeader(raw) : undefined]);
+      assert.deepEqual(inspectState(server), { pending: 0, links: 0 });
+    } finally {
+      secure.destroy();
+      raw.destroy();
+      earlier.destroy();
+      reader.close();
+      server.close();
+    }
+  });
+}
 
 for (const kind of KINDS) {
   test(`${kind}: a stream whose hook closes the server while the library links it to its TLSSocket keeps no listener or link`, async () => {
@@ -205,7 +401,7 @@ test("two hooks, one destroying the stream with an error as its 'close' listener
 
 const FIXTURES = join(__dirname, '..', '..', 'test', 'fixtures');
 
-// what a TLS server links by its 4-tuple
+// Address properties on a stream passed in by the app.
 const ADDRESSED = { remoteAddress: '192.0.2.1', remotePort: 4555, localAddress: '192.0.2.2', localPort: 443 };
 
 test("a stream whose _destroy fails, at once or later, after its hook closes the server or destroys it as the library hands it on, has its error heard", async () => {
@@ -679,7 +875,7 @@ test('streams whose hooks re-enter the library while a net server holds them get
 test('on a TLS server, streams with a header whose hooks re-enter the library leave no link behind', (t) =>
   sweeps(t, 'tls', { total: 11_424, hooked: 8_500, driven: 11_190, reached: 8_270 }));
 
-test('on a TLS server, streams with addresses, which it links by their 4-tuple, leave no link behind either', (t) =>
+test('on a TLS server, injected streams with address properties leave no link behind either', (t) =>
   sweeps(t, 'tls-addressed', { total: 11_424, hooked: 8_500, driven: 11_190, reached: 8_270 }));
 
 test("a hook that breaks the stream as a listener goes, and another that emits an 'error' as the guard comes, leave one outcome", (t) =>

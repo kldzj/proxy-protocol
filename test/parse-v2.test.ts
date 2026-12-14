@@ -216,6 +216,20 @@ test('trailing application bytes do not change the length', () => {
   if (d.kind === 'header') assert.equal(d.length, h.length);
 });
 
+test('a header without TLVs gets its own empty list even when the next bytes look like a TLV', () => {
+  const address = { family: 'ipv4', transport: 'tcp', source: '192.0.2.1', destination: '192.0.2.2' } as const;
+  for (const header of [v2(address), v2({ ...address, command: 'local' }), v2({})]) {
+    const a = decide(header);
+    const b = decide(Buffer.concat([header, Buffer.from([0x01, 0, 2, 0x68, 0x32])]));
+    assert.equal(a.kind, 'header');
+    assert.deepEqual(b, a);
+    if (a.kind !== 'header' || b.kind !== 'header') continue;
+    assert.deepEqual(a.header.tlvs, []);
+    assert.notEqual(a.header.tlvs, b.header.tlvs);
+    assert.ok(!('alpn' in b.header));
+  }
+});
+
 test('TLV values view one copy of the TLVs, which holds nothing of the input around them', () => {
   const h = Buffer.from(AWS_NLB_HEADER, 'hex');
   const input = Buffer.concat([h, Buffer.from('GET / HTTP/1.1\r\n')]);

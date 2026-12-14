@@ -1,6 +1,6 @@
 name: Publish
 # A version tag (v*) runs the full test matrix, builds, stages the package on npm for approval with 2FA, and drafts a
-# GitHub release. A version can be staged only once, so after a failure re-run only the failed jobs.
+# GitHub release. Rerun only failed jobs after a failure. A new tag choice requires rejecting the existing stage first.
 on:
   push:
     tags:
@@ -43,78 +43,7 @@ jobs:
           package-manager-cache: false # no dependency cache for a build that ships
       - name: Check the tag and the CHANGELOG
         id: release
-        run: |
-          mkdir -p "$RUNNER_TEMP/release"
-          node <<'EOF'
-          const fs = require('node:fs');
-          const fail = (message) => {
-            console.log(`::error::${message}`);
-            process.exit(1);
-          };
-          const { name, version } = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-          const tag = process.env.GITHUB_REF_NAME;
-          if (tag !== `v${version}`) fail(`The tag ${tag} does not match the version in package.json (${version}).`);
-          const prerelease = version.includes('-');
-          const [, newest] = fs.readFileSync('CHANGELOG.md', 'utf8').split(/^## /m);
-          if (newest === undefined) fail('CHANGELOG.md has no "## <version>" section.');
-          const [heading, ...body] = newest.split('\n');
-          const title = heading.trim();
-          const date = title.slice(`${version} — `.length);
-          if (!title.startsWith(`${version} — `) || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-            fail(`The newest CHANGELOG heading is "## ${title}", and it must be "## ${version} — YYYY-MM-DD".`);
-          }
-          // GitHub shows every newline in a release body as a line break, so rejoin the CHANGELOG's wrapped lines.
-          const startsBlock = /^\s*([-*+] |\d+[.)] |#|>|\||```)/;
-          const standsAlone = /^\s*(#|\||```)/;
-          const lines = [];
-          let fenced = false;
-          for (const line of body.join('\n').trim().split('\n')) {
-            const previous = lines.at(-1);
-            if (!fenced && line.trim() && previous?.trim() && !startsBlock.test(line) && !standsAlone.test(previous)) {
-              lines[lines.length - 1] = `${previous.trimEnd()} ${line.trim()}`;
-            } else {
-              lines.push(line);
-            }
-            if (line.trimStart().startsWith('```')) fenced = !fenced;
-          }
-          const notes = lines.join('\n').trim();
-          if (notes === '') fail(`The CHANGELOG section "## ${title}" is empty.`);
-          fs.writeFileSync(`${process.env.RUNNER_TEMP}/release/notes.md`, `${notes}\n`);
-          // Publishing moves the tag it names, so the tag depends on what the tags name now.
-          const core = (v) => v.split('-')[0].split('.').map(Number);
-          const newer = (a, b) => {
-            const [x, y] = [core(a), core(b)];
-            const i = x.findIndex((n, k) => n !== y[k]);
-            return i === -1 ? b.includes('-') && !a.includes('-') : x[i] > y[i];
-          };
-          const [major] = core(version);
-          const url = `https://registry.npmjs.org/-/package/${name.replace('/', '%2f')}/dist-tags`;
-          fetch(url)
-            .then((response) => {
-              // a package never published has no tags, and for a scoped one the registry answers 401
-              if (response.status === 401 || response.status === 404) return {};
-              if (response.status !== 200) fail(`npm's registry answered ${response.status} for the tags of ${name}.`);
-              return response.json();
-            }, (error) => fail(`Could not reach npm's registry for the tags of ${name} (${error.cause?.code ?? error.message}).`))
-            .then((tags) => {
-              if (tags === null || typeof tags !== 'object' || Array.isArray(tags)) throw new Error('the registry sent no tags');
-              const { latest, next } = tags;
-              let distTag;
-              if (!latest) distTag = prerelease ? 'next' : 'latest';
-              else if (!prerelease) distTag = newer(version, latest) ? 'latest' : `latest-${major}`;
-              else if (latest.includes('-') && core(latest)[0] === major) distTag = 'latest';
-              else distTag = next && newer(next, version) ? `next-${major}` : 'next';
-              const summary = [
-                `When this ran, \`latest\` named ${latest ?? 'nothing'} and \`next\` named ${next ?? 'nothing'}, so ${version} goes under \`${distTag}\`. If another version is waiting for approval, approve the older one first.`,
-              ];
-              if (distTag === 'latest' && next && next !== version && !newer(next, version)) {
-                summary.push(`After approving, run \`npm dist-tag add ${name}@${version} next\`, so that \`next\` doesn't stay on ${next}.`);
-              }
-              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### npm tags\n\n${summary.join('\n\n')}\n\n`);
-              fs.appendFileSync(process.env.GITHUB_OUTPUT, `dist-tag=${distTag}\nprerelease=${prerelease}\n`);
-            })
-            .catch((error) => fail(`Could not choose the npm tag for ${name} (${error.message}).`));
-          EOF
+        uses: kldzj/prepare-npm-release@4f0c2b72d924a1e59326773cba361eb6a4d60daf
       - name: Install
         run: pnpm install --frozen-lockfile --ignore-scripts # no dependency needs its install scripts
       - name: Build
@@ -187,7 +116,9 @@ jobs:
             if [ "$status" = 0 ]; then
               echo "### Staged on npm under \`$DIST_TAG\`"
               echo
-              echo "Check its SHASUM against the build job's, then approve it under Staged Packages on npmjs.com."
+              echo "Use \`npm stage view <stage-id>\` with the ID from the log below. Match the package, version, tag and SHASUM to this build."
+              echo "Follow the build job's **npm tags** checks before approving under Staged Packages on npmjs.com."
+              echo "Keep the GitHub release in draft until this version is published on npm."
             else
               echo "### Staging on npm failed"
             fi

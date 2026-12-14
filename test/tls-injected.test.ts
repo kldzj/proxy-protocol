@@ -346,6 +346,33 @@ test(
   },
 );
 
+test('an injected stream with address properties and a TCP connection keep separate links', async () => {
+  const s = await serveTls('tls', { from: 'anywhere' });
+  const [client, stream] = duplexPair();
+  try {
+    const { header, visitor } = HEADERS[0]!;
+    const tcp = await send(s.port, [header]);
+    await until(() => inspectState(s.server)?.links === 1 && s.handed.length === 1);
+    Object.assign(stream, {
+      remoteAddress: tcp.socket.localAddress, remotePort: tcp.socket.localPort,
+      localAddress: tcp.socket.remoteAddress, localPort: tcp.socket.remotePort,
+    });
+    s.server.emit('connection', stream);
+    client.write(HEADERS[1]!.header);
+    await until(() => s.handed.length === 2);
+    assert.deepEqual(inspectState(s.server), { pending: 0, links: 2 });
+    stream.destroy();
+    await until(() => inspectState(s.server)?.links === 1);
+    const answer = await bounded(secureExchange(s, tcp.socket), 5_000, 'the TCP exchange');
+    assert.deepEqual(answer, { remoteAddress: visitor.address, remotePort: visitor.port });
+    assert.deepEqual(inspectState(s.server), { pending: 0, links: 0 });
+  } finally {
+    client.destroy();
+    stream.destroy();
+    await s.close();
+  }
+});
+
 const injectedOutcome = HAS_TLS_SOCKET ? 'TLS sockets get the header' : 'one warning for the process says TLS sockets go without the header';
 
 test(`streams injected with emit('connection') into tls, https and h2 servers: ${injectedOutcome}, and nothing throws`, async (t) => {
@@ -356,9 +383,12 @@ test(`streams injected with emit('connection') into tls, https and h2 servers: $
       await t.test(kind, async () => {
         const s = await serveTls(kind, { from: 'anywhere' });
         try {
-          for (const { name, header, visitor } of HEADERS) {
+          // Start with an addressed stream so an unaddressed one can't mask a missing warning.
+          const cases = HEADERS.flatMap((header) => [{ ...header, own: addresses(40001) }, { ...header, own: {} }]);
+          for (const { name, header, visitor, own } of cases) {
             const from = s.seen.length;
             const [client, server] = duplexPair();
+            Object.assign(server, own);
             s.server.emit('connection', server);
             const answer = await bounded(secureExchange(s, client, header), 10_000, `the ${kind} exchange`);
             // the library lets go of a stream it couldn't link at its 'close'
@@ -366,6 +396,7 @@ test(`streams injected with emit('connection') into tls, https and h2 servers: $
             client.destroy();
             server.destroy();
             await closed;
+            if (from === 0) await warnedOnceBeforeTlsSocket(warnings.list);
             assert.equal(s.seen.length - from, WHERE[kind].length, name);
             if (HAS_TLS_SOCKET) {
               assert.deepEqual(answer, { remoteAddress: visitor.address, remotePort: visitor.port }, name);

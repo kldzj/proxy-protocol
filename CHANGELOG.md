@@ -7,6 +7,30 @@ All notable changes to this package are documented here. The format follows
 Versions up to 1.0.1 have no changelog. The [git tags](https://github.com/kldzj/proxy-protocol/tags) show what
 they contain.
 
+## 2.0.0-rc.1 — 2026-12-15
+
+### Fixed
+
+- On Node.js before 26.14, a TLS socket passed from a handshake callback to another attached server on TCP now
+  keeps the header the first server read. Both servers need 2.0.0-rc.1 or later for this. If Node.js can't link
+  the sockets during the handshake, pass the TLS socket on from `'secureConnection'`.
+  [One header per connection](https://github.com/kldzj/proxy-protocol/blob/v2.0.0-rc.1/README.md#one-header-per-connection)
+- An injected stream with address properties keeps its own place on a TLS server, even when a TCP connection has
+  the same addresses and ports. On Node.js before 26.14, the library now gives the documented
+  `KLDZJ_PROXY_PROTOCOL_TLS_PIPE` warning for these streams too.
+- On every supported Node.js version, a TLS server closes a socket as `unsupported` if sealing it prevented
+  Node.js from reading its addresses.
+- If a TLS socket can't take all the addresses from a sealed socket, it keeps its original address for the
+  error report. A throwing cleanup hook no longer prevents a completed TLS handoff.
+- If a listener throws during setup or a header read, the library now releases the connection immediately.
+  With `strict: false`, the timeout could previously pass on a stream with missing bytes.
+
+### Changed
+
+- The library remembers up to 1,024 matching peer addresses per `from` list. It also creates fewer temporary
+  arrays and buffer views when reading headers and passing sockets on, and skips TLV decoding for headers
+  without TLVs.
+
 ## 2.0.0-rc.0 — 2026-12-13
 
 2.0 is a new implementation, with `attach(server, options)` for any `net`, `http`, `https`, `tls` or `http2` server and

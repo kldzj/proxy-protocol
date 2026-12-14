@@ -178,7 +178,7 @@ function makeCase(name: string, server: net.Server, variant: Variant, addressed 
       else setImmediate(() => callback(new Error('destroy failed later')));
     },
   });
-  // so that a TLS server links it by its 4-tuple
+  // An injected stream can report addresses even though its TLS socket has none.
   if (addressed) Object.assign(stream, ADDRESSES);
   const c: Case = {
     name,
@@ -309,7 +309,6 @@ function restored(c: Case): boolean {
   return same(Object.getOwnPropertyDescriptor(c.stream, 'push'), c.push) && same(Object.getOwnPropertyDescriptor(c.stream, 'emit'), c.emit);
 }
 
-// Each case has a server of its own, so these never meet another case's link.
 const ADDRESSES = { remoteAddress: '192.0.2.1', remotePort: 40000, localAddress: '192.0.2.2', localPort: 443 };
 
 const logs = new WeakMap<net.Server, string[]>();
@@ -547,7 +546,6 @@ async function sweepingOut(failures: Failures): Promise<Reach> {
             cases.set(first.stream, first);
             inject(first, 'header');
             firsts.push(first);
-            // another 4-tuple, so the second isn't linked in place of the first
             const second = makeCase(name, server, variant, false);
             if (addressed) Object.assign(second.stream, { ...ADDRESSES, remotePort: ADDRESSES.remotePort + 1 });
             second.hooks = 1;
