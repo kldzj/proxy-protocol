@@ -7,6 +7,28 @@ All notable changes to this package are documented here. The format follows
 Versions up to 1.0.1 have no changelog. The [git tags](https://github.com/kldzj/proxy-protocol/tags) show what
 they contain.
 
+## 2.0.0-rc.2 — 2026-12-17
+
+### Fixed
+
+- Attached `net`, `http` and `http2.createServer()` servers now close a socket as `unsupported` if it was sealed
+  before Node.js read its addresses, as TLS servers have since rc.1. Passing such a socket in with
+  `emit('connection', socket)` used to throw a `TypeError`. Passing in a frozen socket can still throw, from that call
+  or later from Node.js's own code.
+  [Sockets closed as `unsupported`](https://github.com/kldzj/proxy-protocol/blob/v2.0.0-rc.2/README.md#sockets-closed-as-unsupported)
+- When code that runs during a TLS handshake, such as an `SNICallback`, seals the TLS socket before Node.js has read
+  its addresses, the `unsupported` error now says that the handshake code did it. In rc.1 the message said to pass
+  the socket in before sealing it. A socket sealed while a TLS server held it for its header gets a message that says
+  so too.
+
+### Changed
+
+- On `net`, `http` and `http2.createServer()` servers, a socket that code gave its own `remoteAddress` and then sealed,
+  but not frozen, before Node.js read its addresses is now always closed as `unsupported`. With `strict` on, rc.1 closed
+  it as `untrusted` if the peer wasn't listed, or as `missing` if a listed peer sent no header. It handed the socket on
+  if its header had no addresses, such as v1 `UNKNOWN` or v2 `LOCAL`, or if `strict: false` let it through. On `http`
+  and `http2.createServer()` servers, Node.js's own code then threw a `TypeError`.
+
 ## 2.0.0-rc.1 — 2026-12-15
 
 ### Fixed

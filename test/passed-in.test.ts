@@ -569,3 +569,190 @@ test("the library's mark symbols that other code puts on a socket mean nothing w
   await turns();
   assert.deepEqual(seen, [`handed on ${VISITOR.address}`]);
 });
+
+// Node's address getters cache what they read on the socket, and throw on one sealed before then. A remoteAddress of the
+// socket's own answers the library's check of the peer, but Node's getters still throw. In a process of its own, where
+// no helper's channel subscriber makes Node.js read the addresses.
+test("a socket sealed before Node.js read its addresses, with or without a remoteAddress of its own, passed into an attached net, http or http2 server, is closed as unsupported whatever its header and the server's options, and emit doesn't throw", async () => {
+  const result = await runNode(`
+    const net = require('node:net');
+    const http = require('node:http');
+    const http2 = require('node:http2');
+    const { attach } = require('@kldzj/proxy-protocol');
+    const KINDS = { net: () => net.createServer(), http: () => http.createServer(), http2: () => http2.createServer() };
+    const OPTIONS = {
+      listed: { from: '127.0.0.1' },
+      anywhere: { from: 'anywhere' },
+      'unlisted, strict on': { from: '192.0.2.0/24' },
+      'unlisted, strict: false': { from: '192.0.2.0/24', strict: false },
+    };
+    const HOW = { sealed: Object.seal, 'made to take no new properties': Object.preventExtensions };
+    const OWN = { 'nothing of its own': false, 'its own remoteAddress': true };
+    const HEADERS = { 'v1 with addresses': 'PROXY TCP4 203.0.113.7 198.51.100.9 51234 443\\r\\n', 'v1 UNKNOWN': 'PROXY UNKNOWN\\r\\n', 'no header': '' };
+    const uncaught = [];
+    process.on('uncaughtException', (e) => uncaught.push(e.constructor.name + ': ' + e.message));
+    async function row(kind, options, how, own, header) {
+      const seen = [];
+      const server = attach(KINDS[kind](), { ...OPTIONS[options], headerTimeout: 200 });
+      server.on('connection', () => seen.push('handed on'));
+      server.on('proxyProtocolError', (e) => seen.push('error ' + e.code + ': ' + e.message));
+      server.on('proxyProtocolDrop', (reason) => seen.push('drop ' + reason));
+      const front = net.createServer((s) => {
+        s.on('error', () => {});
+        if (OWN[own]) Object.defineProperty(s, 'remoteAddress', { value: '127.0.0.1', configurable: true });
+        HOW[how](s);
+        try {
+          seen.push('emit returned ' + server.emit('connection', s));
+        } catch (e) {
+          seen.push('emit threw ' + e.constructor.name);
+        }
+      });
+      await new Promise((resolve) => front.listen(0, '127.0.0.1', resolve));
+      const c = net.connect(front.address().port, '127.0.0.1', () => HEADERS[header] && c.write(HEADERS[header]));
+      c.on('error', () => {});
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 300);
+        c.once('close', () => { clearTimeout(timer); resolve(); });
+      });
+      c.destroy();
+      front.close();
+      server.close();
+      return seen;
+    }
+    (async () => {
+      const results = {};
+      for (const kind of Object.keys(KINDS)) {
+        for (const options of Object.keys(OPTIONS)) {
+          for (const how of Object.keys(HOW)) {
+            for (const own of Object.keys(OWN)) {
+              for (const header of Object.keys(HEADERS)) {
+                results[[kind, options, how, own, header].join(', ')] = await row(kind, options, how, own, header);
+              }
+            }
+          }
+        }
+      }
+      console.log(JSON.stringify({ results, uncaught }));
+      process.exit(0);
+    })();
+  `);
+  assert.equal(result.stderr, '');
+  const { results, uncaught } = JSON.parse(result.stdout) as { results: Record<string, string[]>; uncaught: string[] };
+  assert.deepEqual(uncaught, []);
+  assert.equal(Object.keys(results).length, 3 * 4 * 2 * 2 * 3);
+  for (const [row, seen] of Object.entries(results)) {
+    assert.equal(seen.length, 2, `${row}: ${seen.join(' | ')}`);
+    assert.equal(seen[0], 'emit returned true', row);
+    // The message is about this socket and this server, which has no TLS socket to link, whatever its options.
+    assert.match(seen[1]!, /^error unsupported: .*as code made it take no new properties before Node\.js read them\. Pass the socket in before sealing it\.$/, row);
+    assert.doesNotMatch(seen[1]!, /TLS/, row);
+  }
+});
+
+// Node.js throws later from its own code on a frozen socket that is closed, so these servers let emit throw at once. In a
+// process of its own, where no helper's channel subscriber makes Node.js read the addresses.
+test('a frozen socket passed into an attached net, http or http2 server makes emit throw if Node.js has yet to read its remote address, and goes to the server as before if strict: false lets it through after', async () => {
+  const result = await runNode(`
+    const net = require('node:net');
+    const http = require('node:http');
+    const http2 = require('node:http2');
+    const { attach } = require('@kldzj/proxy-protocol');
+    const KINDS = { net: () => net.createServer(), http: () => http.createServer(), http2: () => http2.createServer() };
+    const OPTIONS = { listed: { from: '127.0.0.1' }, 'unlisted, strict: false': { from: '192.0.2.0/24', strict: false } };
+    const READ = { 'nothing read': () => {}, 'remote address read': (s) => s.remoteAddress };
+    const uncaught = [];
+    process.on('uncaughtException', (e) => uncaught.push(e.constructor.name + ': ' + e.message));
+    async function row(kind, options, read) {
+      const seen = [];
+      const server = attach(KINDS[kind](), { ...OPTIONS[options], headerTimeout: 200 });
+      server.on('connection', () => seen.push('handed on'));
+      server.on('proxyProtocolError', (e) => seen.push('error ' + e.code));
+      const front = net.createServer((s) => {
+        s.on('error', () => {});
+        READ[read](s);
+        Object.freeze(s);
+        try {
+          seen.push('emit returned ' + server.emit('connection', s));
+        } catch (e) {
+          seen.push('emit threw ' + e.constructor.name);
+        }
+      });
+      await new Promise((resolve) => front.listen(0, '127.0.0.1', resolve));
+      const c = net.connect(front.address().port, '127.0.0.1', () => c.write('PROXY UNKNOWN\\r\\n'));
+      c.on('error', () => {});
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 300);
+        c.once('close', () => { clearTimeout(timer); resolve(); });
+      });
+      c.destroy();
+      front.close();
+      server.close();
+      return seen.join(' | ');
+    }
+    (async () => {
+      const results = {};
+      for (const kind of Object.keys(KINDS)) {
+        for (const options of Object.keys(OPTIONS)) {
+          for (const read of Object.keys(READ)) {
+            // A listed peer's frozen socket is closed, which makes Node.js throw later.
+            if (options === 'listed' && read !== 'nothing read') continue;
+            results[kind + ', ' + options + ', ' + read] = await row(kind, options, read);
+          }
+        }
+      }
+      console.log(JSON.stringify({ results, uncaught }));
+      process.exit(0);
+    })();
+  `);
+  assert.equal(result.stderr, '');
+  const { results, uncaught } = JSON.parse(result.stdout) as { results: Record<string, string>; uncaught: string[] };
+  assert.deepEqual(uncaught, []);
+  const expected: Record<string, string> = {};
+  for (const kind of ['net', 'http', 'http2']) {
+    expected[`${kind}, listed, nothing read`] = 'emit threw TypeError';
+    expected[`${kind}, unlisted, strict: false, nothing read`] = 'emit threw TypeError';
+    // Node's http code throws on it once it has it.
+    expected[`${kind}, unlisted, strict: false, remote address read`] = kind === 'net' ? 'handed on | emit returned true' : 'emit threw TypeError';
+  }
+  assert.deepEqual(results, expected);
+});
+
+// A socket whose addresses Node.js read before it was sealed goes on as before.
+test('a socket sealed after Node.js read its addresses is read as before: closed as unsupported if the header has addresses for it, handed on if not', async () => {
+  const result = await runNode(`
+    const net = require('node:net');
+    const { attach } = require('@kldzj/proxy-protocol');
+    const HEADERS = { 'v1 with addresses': 'PROXY TCP4 203.0.113.7 198.51.100.9 51234 443\\r\\n', 'v1 UNKNOWN': 'PROXY UNKNOWN\\r\\n' };
+    async function row(header) {
+      const seen = [];
+      const server = attach(net.createServer(), { from: '127.0.0.1', headerTimeout: 200 });
+      server.on('connection', (s) => seen.push('handed on ' + s.remoteAddress));
+      server.on('proxyProtocolError', (e) => seen.push('error ' + e.code + ': ' + e.message.split(',')[0]));
+      const front = net.createServer((s) => {
+        s.on('error', () => {});
+        void [s.remoteAddress, s.localAddress];
+        Object.seal(s);
+        seen.push('emit returned ' + server.emit('connection', s));
+      });
+      await new Promise((resolve) => front.listen(0, '127.0.0.1', resolve));
+      const c = net.connect(front.address().port, '127.0.0.1', () => c.write(HEADERS[header]));
+      c.on('error', () => {});
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      c.destroy();
+      front.close();
+      server.close();
+      return seen.join(' | ');
+    }
+    (async () => {
+      const results = {};
+      for (const header of Object.keys(HEADERS)) results[header] = await row(header);
+      console.log(JSON.stringify(results));
+      process.exit(0);
+    })();
+  `);
+  assert.equal(result.stderr, '');
+  assert.deepEqual(JSON.parse(result.stdout), {
+    'v1 with addresses': "emit returned true | error unsupported: The socket can't take the visitor's address from the PROXY protocol header",
+    'v1 UNKNOWN': 'emit returned true | handed on 127.0.0.1',
+  });
+});

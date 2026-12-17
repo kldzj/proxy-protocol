@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import net from 'node:net';
 import { test } from 'node:test';
 import type { ProxyHeader } from '../src/header';
-import { applyHeader, copyApplied, markRead, proxyHeader, realRemote, wasRead } from '../src/socket';
+import { peerOf } from '../src/registry';
+import { applyHeader, copyApplied, markRead, proxyHeader, wasRead } from '../src/socket';
 
 async function pair(): Promise<{ server: net.Socket; client: net.Socket; close: () => void }> {
   const listener = net.createServer();
@@ -246,16 +247,18 @@ test('a failed copy from a sealed socket leaves the peer address on the receivin
   }
 });
 
-test('realRemote gives the address and port a socket had before the header overrode them', async () => {
+// The registry's peers member, which other copies of the library may read.
+test('applyHeader records the address and port a socket had before the header overrode them, and nothing when it keeps them', async () => {
   const overridden = await pair();
   const kept = await pair();
   try {
     const before = { address: overridden.server.remoteAddress, port: overridden.server.remotePort };
     applyHeader(overridden.server, tcp4, true);
     assert.equal(overridden.server.remoteAddress, '203.0.113.7');
-    assert.deepEqual(realRemote(overridden.server), before);
+    assert.deepEqual(peerOf(overridden.server), before);
     applyHeader(kept.server, tcp4, false);
-    assert.deepEqual(realRemote(kept.server), { address: '127.0.0.1', port: kept.client.localPort });
+    assert.equal(peerOf(kept.server), undefined);
+    assert.deepEqual([kept.server.remoteAddress, kept.server.remotePort], ['127.0.0.1', kept.client.localPort]);
   } finally {
     overridden.close();
     kept.close();

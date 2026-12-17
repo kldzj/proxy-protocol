@@ -135,7 +135,7 @@ function warnIfUnkeyed(state: State): Success {
 
 /** Why the library can't hand on a TLS socket or link the raw socket under it. */
 export interface Refusal {
-  reason: 'opaque' | 'held' | 'uncarried' | 'unlinked' | 'early' | 'hook';
+  reason: 'opaque' | 'held' | 'uncarried' | 'unlinked' | 'sealed' | 'early' | 'hook';
   cleanup?: () => void;
 }
 
@@ -169,8 +169,11 @@ export function inherit(socket: object): Handoff | undefined {
   }
   if (socket instanceof (require('node:tls') as typeof tls).TLSSocket) {
     const found = ends(socket);
-    // Even a read parent with no addresses to copy can't make the wrapper's throwing getters usable.
-    if (found === undefined) return { reason: 'unlinked' };
+    // Even a read parent with no addresses to copy can't make the wrapper's throwing getters usable. Mid-handshake,
+    // code that had the TLS socket during its handshake sealed it, usually a handshake callback, or the app that made it
+    // for STARTTLS. After it, the seal may date from an unattached server's handshake, which the library can't see, but
+    // it came before the socket was passed in either way.
+    if (found === undefined) return { reason: socket.alpnProtocol === null ? 'sealed' : 'unlinked' };
     const key = realTuple(found);
     const raw = key === undefined ? undefined : handshakeFor(key)?.raw;
     if (raw && raw !== socket && !raw.destroyed) {
@@ -213,7 +216,8 @@ export function carry(state: State, socket: net.Socket): Handoff {
 function give(state: State, socket: net.Socket): Handoff {
   // A callback can replace tlsSocket.socket. Prefer the matching TCP connection while it is on record.
   const found = ends(socket);
-  if (found === undefined) return { reason: 'unlinked' };
+  // sealed by code that ran during its handshake
+  if (found === undefined) return { reason: 'sealed' };
   const key = realTuple(found);
   const raw = key === undefined ? undefined : state.links.get(key);
   if (raw !== undefined && !raw.destroyed) return transfer(raw, socket);

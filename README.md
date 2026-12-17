@@ -326,7 +326,10 @@ forwarded by another attached server keeps any visitor address that server alrea
 unavailable if the raw or TLS socket was sealed before Node.js read it.
 
 The library rejects connections without throwing or emitting `'error'` on the socket, with or without a
-`'proxyProtocolError'` listener. Exceptions from your own listeners and stream hooks still propagate.
+`'proxyProtocolError'` listener. Exceptions from your own listeners and stream hooks still propagate. Passing in a
+frozen socket with `emit('connection')` can still throw, from that call or later from Node.js's own code, as the socket
+can't take the properties that Node.js and the library add. A frozen socket that reaches Node.js's TLS code can also
+make Node.js abort the process when the peer hangs up, with or without the library, so don't freeze sockets.
 
 ```ts
 import type { Socket } from 'node:net';
@@ -363,8 +366,8 @@ These are the causes, with what to do about each.
 | Other code read from the socket and didn't put the bytes back ([Sockets passed in](#sockets-passed-in-with-emitconnection)). | Pass the socket in before reading from it, or put back what you read with `unshift()`. |
 | Other code read from a stream that doesn't count the bytes it holds, such as a `PassThrough`, before the library read the header ([Sockets passed in](#sockets-passed-in-with-emitconnection)). | Pass the stream in before reading from it, and leave it alone until your code has it. |
 | The socket comes from the `'upgrade'` or `'connect'` event of an `http` server without the library, whose parser read the request from it ([Sockets passed in](#sockets-passed-in-with-emitconnection)). | Attach that `http` server too, or pass such sockets only to servers without the library. |
-| On a TLS server, code that ran during the handshake, such as an `SNICallback`, fixed one of the TLS socket's address properties. | Change a TLS socket's properties only once your code has it. |
-| Node.js couldn't read the addresses of a raw or TLS socket sealed before it reached the app. | Pass the socket to the TLS server before sealing it, and leave the TLS socket extensible during the handshake. |
+| On a TLS server, code that ran during the handshake, such as an `SNICallback`, sealed the TLS socket or fixed one of its address properties. | Change a TLS socket's properties only once your code has it. |
+| Node.js couldn't read the addresses of a socket that was sealed before it was passed in, or while a TLS server held it for its header. | Seal a socket only once the server has handed it to your code. |
 | A stream hook threw while the library was setting up the connection. | Check the stream's `'newListener'` and `'removeListener'` hooks. The original exception still propagates. |
 | The stream threw while the library was reading the header. | Check its `read()` method and `'data'` listeners. The original exception still propagates. |
 | A TLS socket was passed on during the handshake and the receiving server couldn't link it to the connection under it. | Pass it on from the TLS server's `'secureConnection'` listener. |
@@ -483,9 +486,10 @@ are the other differences.
   through either way.
 - Once your code has the socket, the library has added nothing to it but the visitor's address in `remoteAddress`,
   `remotePort`, `remoteFamily`, `clientAddress`, `clientPort`, `proxyAddress` and `proxyPort`, and has no listeners
-  on it. On TLS servers it keeps one `'close'` listener on the TCP socket until the TLS socket over it reaches
-  the server, on every Node.js version. While it holds a socket, it listens for `'readable'`, `'error'`,
-  `'end'` and `'close'`.
+  on it. On TLS servers it keeps one `'close'` listener on the TCP socket, on every Node.js version, until the server
+  emits the TLS socket over it in an event such as `'secureConnection'`, code passes that TLS socket to another
+  attached server, or the TCP socket closes. While it holds a socket, it listens for `'readable'`, `'error'`, `'end'`
+  and `'close'`.
 
 ### Sockets that were read
 

@@ -90,11 +90,6 @@ export function applyHeader(socket: net.Socket, header: ProxyHeader, overrideRem
   return setHeader(socket, header);
 }
 
-/** The address and port the socket reported before `applyHeader` overrode them. */
-export function realRemote(socket: net.Socket): { address: string | undefined; port: number | undefined } {
-  return peerOf(socket) ?? { address: socket.remoteAddress, port: socket.remotePort };
-}
-
 /**
  * Gives `to` the read mark and what `applyHeader` set on `from`, descriptors included, so a TLSSocket reports the same.
  * Returns false if `to` refused any of it, leaving none of the addresses on it.

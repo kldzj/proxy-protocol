@@ -88,11 +88,16 @@ const HELD_UNDER =
   'The TLS socket was made over a socket that an attached server still holds for its PROXY protocol header. Make the TLS socket once your code has the socket from that server.';
 const UNLINKED =
   "Node.js can't report the socket's addresses, which the library needs to link the TLS socket to its header. Pass the socket in before sealing it.";
+const UNREADABLE = "Node.js can't report the socket's addresses, as code made it take no new properties before Node.js read them. Pass the socket in before sealing it.";
+const SEALED_WHILE_HELD =
+  "Node.js can't report the socket's addresses, which the library needs to link the TLS socket to its header, as code made it take no new properties while the library was reading that header. Leave the socket's properties alone until your code has it.";
+const SEALED_IN_HANDSHAKE =
+  "Node.js can't report the TLS socket's addresses, which the library needs to link it to its header, as code that ran during its handshake made it take no new properties before Node.js read them. Leave the TLS socket's properties alone until your code has it.";
 const EARLY = "The library can't link this TLS socket to the connection under it during the handshake. Pass it on from the TLS server's 'secureConnection' listener.";
 const LISTENER_HOOK = "A stream hook threw while the library was setting up the connection. Check the stream's newListener and removeListener hooks.";
 const READ_FAILED = "The stream threw while the library was reading the PROXY protocol header. Check its read() method and 'data' listeners.";
 const REFUSALS: Record<Refusal['reason'], string> = {
-  opaque: OPAQUE_UNDER, held: HELD_UNDER, uncarried: UNCARRIED, unlinked: UNLINKED, early: EARLY, hook: LISTENER_HOOK,
+  opaque: OPAQUE_UNDER, held: HELD_UNDER, uncarried: UNCARRIED, unlinked: UNLINKED, sealed: SEALED_IN_HANDSHAKE, early: EARLY, hook: LISTENER_HOOK,
 };
 const FROZEN = "The socket is frozen, so the library can't listen to it for its PROXY protocol header or put the visitor's address on it. Pass in a stream that isn't frozen.";
 const timedOut = (ms: number) => `No complete PROXY protocol header arrived within headerTimeout (${ms} ms). Check that the proxy sends one, or raise headerTimeout.`;
@@ -383,9 +388,13 @@ function wrapClose(server: net.Server, state: State, name: 'close' | 'closeAllCo
 
 function connection(server: net.Server, state: State, socket: net.Socket, args: IArguments, heard: boolean): boolean {
   const { options } = state;
-  // Node's first remoteAddress lookup may itself need to add a property to a socket passed in already sealed.
-  if (state.secure && !opaque(socket) && unreadableEnds(socket)) {
-    if (!isTaken(socket)) refuseTls(server, state, socket, { reason: 'unlinked' });
+  // Node's first remoteAddress lookup may itself need to add a property to a socket passed in already sealed. Closing a
+  // frozen one makes Node.js throw later from its own code, so servers other than TLS ones let it make emit throw below.
+  // TLS servers close it, as one let past could reach Node's tls code, which aborts the process once the peer hangs up.
+  if (!opaque(socket) && unreadableEnds(socket) && (state.secure || !Object.isFrozen(socket))) {
+    if (isTaken(socket)) return heard;
+    if (state.secure) refuseTls(server, state, socket, { reason: 'unlinked' });
+    else settleAtArrival(server, state, socket, 'proxyProtocolError', new ProtocolError('unsupported', UNREADABLE, EMPTY));
     return heard;
   }
   // before the check below, as a stream's own remoteAddress getter may pass it to another attached server
@@ -829,7 +838,8 @@ function hold(server: net.Server, state: State, socket: net.Socket, listed: bool
     } catch (error) {
       interrupted(error, LISTENER_HOOK);
     }
-    if (!linkable) return reject('unsupported', UNLINKED);
+    // It was extensible as it arrived, or connection() would have refused it.
+    if (!linkable) return reject('unsupported', SEALED_WHILE_HELD);
     // The swept sockets' hooks may have settled this one, or thrown before it was handed on.
     if (!settled) prepare(after, header);
     if (linkable !== true) throw linkable.thrown;

@@ -226,7 +226,7 @@ for (const kind of KINDS) {
   });
 
   // Node's address getters cache what they read on the socket, and throw on one sealed before then.
-  test(`${kind}: a TLS socket an SNICallback sealed or made non-extensible is closed as unsupported, and nothing throws`, async () => {
+  test(`${kind}: a TLS socket an SNICallback sealed or made non-extensible is closed as unsupported, saying the handshake did it, and nothing throws`, async () => {
     const uncaught = watchUncaught();
     try {
       // Even if there are no visitor addresses to copy, Node's own getters must still work.
@@ -250,10 +250,12 @@ for (const kind of KINDS) {
             },
           },
         });
+        const messages: string[] = [];
         for (const server of [s.server, receiver]) {
-          server.on('proxyProtocolError', (error: { code: string }, socket: net.Socket) =>
-            errors.push(`${server === receiver ? 'receiver' : 'server'} ${error.code} ${socket instanceof tls.TLSSocket ? 'TLS socket' : 'other'}`),
-          );
+          server.on('proxyProtocolError', (error: { code: string; message: string }, socket: net.Socket) => {
+            errors.push(`${server === receiver ? 'receiver' : 'server'} ${error.code} ${socket instanceof tls.TLSSocket ? 'TLS socket' : 'other'}`);
+            messages.push(error.message);
+          });
         }
         try {
           const outcome = await exchange(s, [], header).then(
@@ -264,6 +266,9 @@ for (const kind of KINDS) {
           await settled(s);
           const expected = `${early ? 'receiver' : 'server'} unsupported TLS socket`;
           assert.deepEqual([outcome, errors, s.seen, s.clientErrors], ['failed', [expected], [], []], how);
+          // The callback sealed the TLS socket, so the message names the handshake.
+          assert.match(messages[0]!, /during its handshake/, how);
+          assert.doesNotMatch(messages[0]!, /Pass the socket in/, how);
           // Check before closing either server, as shutdown would sweep any abandoned link.
           assert.deepEqual(inspectState(s.server), { pending: 0, links: 0 }, how);
           assert.deepEqual(inspectState(receiver), { pending: 0, links: 0 }, how);
@@ -275,6 +280,55 @@ for (const kind of KINDS) {
       assert.deepEqual(uncaught.list, []);
     } finally {
       uncaught.stop();
+    }
+  });
+
+  test(`${kind}: the library's 'close' listener on the TCP socket goes once the server emits the TLS socket over it, code passes that TLS socket on during the handshake, or the TCP socket closes`, async () => {
+    // Found by its function's name, so Node's own 'close' listeners don't count.
+    const ours = (raw: net.Socket) => raw.listeners('close').filter((listener) => listener.name === 'unlink').length;
+    const expected = {
+      secureConnection: ['connection 1', 'secureConnection 0', 'close 0'],
+      keylog: ['connection 1', 'keylog 0', 'close 0'],
+      SNICallback: ['connection 1', 'before 1', 'after 0', 'close 0'],
+      close: ['connection 1', 'close 0'],
+    };
+    for (const when of Object.keys(expected) as (keyof typeof expected)[]) {
+      const counts: string[] = [];
+      let raw: net.Socket | undefined;
+      const receiver = attach(net.createServer(), { from: LISTED });
+      const secure =
+        when === 'SNICallback'
+          ? {
+              SNICallback(this: object, _servername: string, done: (error: Error | null) => void) {
+                counts.push(`before ${ours(raw!)}`);
+                receiver.emit('connection', this);
+                counts.push(`after ${ours(raw!)}`);
+                done(null);
+              },
+            }
+          : {};
+      const s = await serveTls(kind, { from: LISTED }, { secure });
+      s.server.on('connection', (socket: net.Socket) => {
+        raw = socket;
+        counts.push(`connection ${ours(socket)}`);
+        socket.once('close', () => counts.push(`close ${ours(socket)}`));
+      });
+      if (when === 'secureConnection') s.server.on('secureConnection', () => counts.push(`secureConnection ${ours(raw!)}`));
+      if (when === 'keylog') s.server.once('keylog', () => counts.push(`keylog ${ours(raw!)}`));
+      try {
+        if (when === 'close') {
+          const client = await send(s.port, [V1_HEADER]);
+          await until(() => raw !== undefined);
+          client.socket.destroy();
+        } else {
+          await exchange(s, [], V1_HEADER).catch(() => undefined);
+        }
+        await until(() => counts.some((count) => count.startsWith('close')));
+        assert.deepEqual(counts, expected[when], when);
+      } finally {
+        await s.close();
+        receiver.close();
+      }
     }
   });
 
@@ -864,6 +918,92 @@ test('a socket sealed before Node.js read its addresses is closed as unsupported
   };
   for (const alone of [false, true]) {
     assert.deepEqual(await chainInChild(KINDS, rows, alone), everyRow(KINDS, rows, (row) => expected[row]!));
+  }
+});
+
+// The library checks the peer through the socket's own remoteAddress, which hides Node's getter, so Node.js has yet to
+// read the peer's address when the socket is sealed. In a process of its own, where no helper's channel subscriber
+// makes Node.js read it.
+test('a socket sealed while a TLS server held it for its header is closed as unsupported, saying it was sealed then', async () => {
+  const result = await runNode(`
+    const fs = require('node:fs');
+    const net = require('node:net');
+    const tls = require('node:tls');
+    const https = require('node:https');
+    const http2 = require('node:http2');
+    const { attach } = require('@kldzj/proxy-protocol');
+    const key = fs.readFileSync(${JSON.stringify(join(FIXTURES, 'key.pem'))});
+    const cert = fs.readFileSync(${JSON.stringify(join(FIXTURES, 'cert.pem'))});
+    const KINDS = { tls: (o) => tls.createServer(o), https: (o) => https.createServer(o), h2: (o) => http2.createSecureServer(o) };
+    async function row(kind) {
+      const seen = [];
+      const outer = attach(KINDS[kind]({ key, cert }), { from: '127.0.0.1' });
+      outer.on('proxyProtocolError', (e) => seen.push(e.code + ': ' + e.message));
+      outer.on('secureConnection', () => seen.push('handed on'));
+      const front = net.createServer((raw) => {
+        raw.on('error', () => {});
+        Object.defineProperty(raw, 'remoteAddress', { value: '127.0.0.1', configurable: true });
+        outer.emit('connection', raw);
+        Object.seal(raw);
+      });
+      await new Promise((resolve) => front.listen(0, '127.0.0.1', resolve));
+      const c = net.connect(front.address().port, '127.0.0.1', () => setTimeout(() => c.write('PROXY UNKNOWN\\r\\n'), 20));
+      c.on('error', () => {});
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 500);
+        c.once('close', () => { clearTimeout(timer); resolve(); });
+      });
+      c.destroy();
+      front.close();
+      outer.close();
+      return seen;
+    }
+    (async () => {
+      const results = {};
+      for (const kind of Object.keys(KINDS)) results[kind] = await row(kind);
+      console.log(JSON.stringify(results));
+      process.exit(0);
+    })();
+  `);
+  assert.equal(result.stderr, '');
+  const results = JSON.parse(result.stdout) as Record<string, string[]>;
+  assert.deepEqual(Object.keys(results), KINDS);
+  for (const [kind, seen] of Object.entries(results)) {
+    assert.equal(seen.length, 1, `${kind}: ${seen.join(' | ')}`);
+    assert.match(seen[0]!, /^unsupported: .*while the library was reading/, kind);
+    assert.doesNotMatch(seen[0]!, /Pass the socket in before sealing it/, kind);
+  }
+});
+
+// After the handshake, code sealed the TLS socket before passing it in, and the message says so.
+test('a TLS socket sealed after its handshake, before Node.js read its addresses, is closed as unsupported by an attached server it is passed to', async () => {
+  const uncaught = watchUncaught();
+  const seen: string[] = [];
+  const receiver = attach(net.createServer(() => seen.push('handed on')), { from: LISTED });
+  receiver.on('proxyProtocolError', (error: { code: string; message: string }, socket: net.Socket) =>
+    seen.push(`${error.code} ${socket instanceof tls.TLSSocket ? 'TLS socket' : 'other'}: ${error.message}`),
+  );
+  const server = tls.createServer({ key: KEY, cert: CERT }, (socket) => {
+    socket.on('error', () => {});
+    Object.seal(socket);
+    seen.push(`emit returned ${receiver.emit('connection', socket)}`);
+  });
+  try {
+    const { socket } = await send(await listen(server), []);
+    const secure = tls.connect({ socket, servername: 'localhost', ca: CERT });
+    secure.on('error', () => {});
+    await until(() => seen.length > 1);
+    secure.destroy();
+    assert.equal(seen[0], 'emit returned true');
+    assert.match(seen[1]!, /^unsupported TLS socket: .*Pass the socket in before sealing it\.$/);
+    assert.doesNotMatch(seen[1]!, /during its handshake/);
+    assert.equal(seen.length, 2);
+    assert.deepEqual(inspectState(receiver), { pending: 0, links: 0 });
+    assert.deepEqual(uncaught.list, []);
+  } finally {
+    uncaught.stop();
+    await close(server);
+    receiver.close();
   }
 });
 

@@ -1,7 +1,7 @@
 {
   "name": "@kldzj/proxy-protocol",
   "description": "Read the PROXY protocol header (v1 and v2) on any Node.js server, from the load balancers you list. Visitor addresses, TLS details and every TLV, with no dependencies.",
-  "version": "2.0.0-rc.1",
+  "version": "2.0.0-rc.2",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "typesVersions": {
