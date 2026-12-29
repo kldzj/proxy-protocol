@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import net from 'node:net';
-import { test } from 'node:test';
+import { describe, test } from 'node:test';
 import type { ProxyHeader } from '../src/header';
 import { parse, type ParseResult } from '../src/parse-entry';
 import { proxyHeader } from '../src/socket';
@@ -139,27 +139,30 @@ const DELIVERIES: { how: string; chunks: (flight: Buffer) => Buffer[][]; ready?:
   { how: 'already buffered when it is called', chunks: (flight) => [[flight]], ready: (socket, flight) => until(() => socket.readableLength >= flight.length) },
 ];
 
-for (const { how, chunks, ready } of DELIVERIES) {
-  for (const [name, header] of HEADERS) {
-    test(`readHeader leaves the data after the header unread, ${how}: ${name}`, async () => {
-      const reader = await readerServer();
-      try {
-        const after = request();
-        const flight = Buffer.concat([header, after]);
-        reader.ready = (socket) => ready?.(socket, flight);
-        for (const sent of chunks(flight)) {
-          const label = `${name}, ${sent.length > 2 ? `${sent.length} writes of a byte` : `${sent.map((chunk) => chunk.length).join(' + ')} bytes`}`;
-          const { result, before, after: left, socket } = await reader.read(sent, label);
-          assert.deepEqual(result, parse(header), label);
-          assert.deepEqual(left, before, `${label}: the listeners readHeader added are gone`);
-          assert.deepEqual(await bounded(readAll(socket), 5_000, `the rest, ${label}`), after, label);
+// Each test waits on timers, which tick only every 16 ms on Windows. One after another they take 45 s there.
+describe('readHeader leaves the data after the header unread', { concurrency: 8 }, () => {
+  for (const { how, chunks, ready } of DELIVERIES) {
+    for (const [name, header] of HEADERS) {
+      test(`${how}: ${name}`, async () => {
+        const reader = await readerServer();
+        try {
+          const after = request();
+          const flight = Buffer.concat([header, after]);
+          reader.ready = (socket) => ready?.(socket, flight);
+          for (const sent of chunks(flight)) {
+            const label = `${name}, ${sent.length > 2 ? `${sent.length} writes of a byte` : `${sent.map((chunk) => chunk.length).join(' + ')} bytes`}`;
+            const { result, before, after: left, socket } = await reader.read(sent, label);
+            assert.deepEqual(result, parse(header), label);
+            assert.deepEqual(left, before, `${label}: the listeners readHeader added are gone`);
+            assert.deepEqual(await bounded(readAll(socket), 5_000, `the rest, ${label}`), after, label);
+          }
+        } finally {
+          await reader.close();
         }
-      } finally {
-        await reader.close();
-      }
-    });
+      });
+    }
   }
-}
+});
 
 test('readHeader settles as parse() answers on every input in the corpus', async () => {
   const reader = await readerServer();

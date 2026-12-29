@@ -129,7 +129,8 @@ export interface Client {
   connectedAt: number;
 }
 
-const clients = new Set<net.Socket>();
+/** Each open client and the port it connects to, which `remotePort` doesn't give until it has connected. */
+const clients = new Map<net.Socket, number>();
 
 /**
  * Connects and sends each chunk in turn. With `waitForServerRead` (the default for more than one chunk), waits for the
@@ -141,7 +142,7 @@ export async function send(
   { host = HOST, settleMs = 0, waitForServerRead = chunks.length > 1, end = false }: { host?: string; settleMs?: number; waitForServerRead?: boolean; end?: boolean } = {},
 ): Promise<Client> {
   const socket = net.connect({ port, host, noDelay: true });
-  clients.add(socket);
+  clients.set(socket, port);
   socket.on('error', () => {});
   const data: Buffer[] = [];
   socket.on('data', (d: Buffer) => data.push(d));
@@ -354,7 +355,7 @@ export async function serve(kind: Kind, options: Options | null, { allowHalfOpen
 
 /** Destroys every connection to the server, server and client side, and closes it. */
 export async function close(server: net.Server, port = (server.address() as net.AddressInfo | null)?.port): Promise<void> {
-  for (const socket of clients) if (socket.remotePort === port || socket.remotePort === undefined) socket.destroy();
+  for (const [socket, target] of clients) if (target === port) socket.destroy();
   for (const [key, socket] of arrivals) if (key.startsWith(`${port}|`)) socket.destroy();
   await new Promise<void>((resolve) => server.close(() => resolve()));
 }
