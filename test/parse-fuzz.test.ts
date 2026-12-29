@@ -3,7 +3,9 @@ import { test } from 'node:test';
 import { SocketAddress } from 'node:net';
 import type { ProxyHeader } from '../src/header';
 import { decide, decideUnchecked, type Decision, needed, wanted } from '../src/parse';
-import { AWS_NLB_HEADER, ssl, v1, v2 } from './encode';
+import { parse } from '../src/parse-entry';
+import { VALID } from './corpus';
+import { v1, v2 } from './encode';
 
 const SEED = Number(process.env.FUZZ_SEED ?? 0x5eed1234) >>> 0;
 const ROUNDS = 3000;
@@ -30,27 +32,10 @@ function check(input: Uint8Array, label: string) {
     assert.fail(`decideUnchecked threw (${label}, seed ${SEED}): ${String(e)}`);
   }
   if (d.kind === 'header') assert.ok(d.length <= input.length, `length ${d.length} > ${input.length} (${label}, seed ${SEED})`);
-  assert.deepEqual(decide(input), d, `decide differs (${label}, seed ${SEED})`);
+  const decided = decide(input);
+  assert.deepEqual(decided, d, `decide differs (${label}, seed ${SEED})`);
+  assert.deepEqual(parse(input), decided.kind === 'more' ? { kind: 'more', needed: needed(input) } : decided, `parse differs (${label}, seed ${SEED})`);
 }
-
-const VALID: Buffer[] = [
-  v1({ family: 'TCP4', source: '192.0.2.1', destination: '198.51.100.2', sourcePort: 56324, destinationPort: 443 }),
-  v1({ family: 'TCP6', source: '2001:db8::1', destination: '::ffff:192.0.2.1', sourcePort: 1, destinationPort: 2 }),
-  v1('UNKNOWN'),
-  Buffer.from(AWS_NLB_HEADER, 'hex'),
-  v2({ family: 'ipv4', transport: 'tcp', source: '192.0.2.1', destination: '192.0.2.2', sourcePort: 1, destinationPort: 2, tlvs: [{ type: 0x01, value: Buffer.from('h2') }, { type: 0x03, value: new Uint8Array(4) }], crc: true }),
-  v2({
-    family: 'ipv6',
-    transport: 'tcp',
-    source: '2001:db8::1',
-    destination: '2001:db8::2',
-    sourcePort: 5,
-    destinationPort: 6,
-    tlvs: [{ type: 0x20, value: ssl({ flags: 1, verify: 0, sub: [{ type: 0x21, value: Buffer.from('TLSv1.3') }] }) }, { type: 0x05, value: Buffer.alloc(16, 7) }],
-  }),
-  v2({ family: 'unix', transport: 'tcp', sourcePath: '/run/a.sock', destinationPath: '/run/b.sock' }),
-  v2({ command: 'local', family: 'unspec', transport: 'unspec' }),
-];
 
 test('arbitrary bytes never make the parser throw', () => {
   const next = rng(SEED);
@@ -97,10 +82,16 @@ test('every proper prefix of a valid header waits for more, and the whole thing 
     for (let k = 0; k < h.length; k++) {
       const d = decideUnchecked(h.subarray(0, k));
       assert.equal(d.kind, 'more', `header ${n}, prefix ${k}`);
+      const p = parse(h.subarray(0, k));
+      assert.equal(p.kind, 'more', `parse(), header ${n}, prefix ${k}`);
+      if (p.kind === 'more') assert.ok(p.needed >= 1 && p.needed <= h.length - k, `parse(), header ${n}, prefix ${k} needs ${p.needed}`);
     }
     const d = decideUnchecked(h);
     assert.equal(d.kind, 'header', `header ${n}`);
     if (d.kind === 'header') assert.equal(d.length, h.length);
+    const p = parse(h);
+    assert.equal(p.kind, 'header', `parse(), header ${n}`);
+    if (p.kind === 'header') assert.equal(p.length, h.length, `parse(), header ${n}`);
   }
 });
 
@@ -483,8 +474,10 @@ test('random valid headers decode to what was encoded', () => {
     }
 
     const trailing = bytes(int(3) === 0 ? int(20) : 0);
-    const d = decideUnchecked(Buffer.concat([wire, trailing]));
+    const input = Buffer.concat([wire, trailing]);
+    const d = decideUnchecked(input);
     if (d.kind !== 'header') assert.fail(`${label} (seed ${SEED}): got ${d.kind}${d.kind === 'broken' ? `, ${d.message}` : ''}`);
+    assert.deepEqual(parse(input), d, `${label} parse() (seed ${SEED})`);
     assert.equal(d.length, wire.length, label);
     assert.equal(d.header.version, version, label);
     assert.deepEqual(d.header.source, source, `${label} source (seed ${SEED})`);

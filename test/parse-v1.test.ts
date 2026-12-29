@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { decide, signatureMatched, V1_MAX } from '../src/parse';
+import { MALFORMED_V1 } from './corpus';
 import { v1 } from './encode';
 
 const text = (s: string) => Buffer.from(s, 'latin1');
@@ -145,30 +146,7 @@ test('PROXY UNKNOWN carries no addresses', () => {
 });
 
 test('malformed v1 lines', () => {
-  const cases: Record<string, string> = {
-    'unknown with suffix': 'PROXY UNKNOWNX\r\n',
-    'unknown protocol': 'PROXY GARBAGE\r\n',
-    'bare LF': 'PROXY TCP4 192.0.2.1 198.51.100.2 1 2\n',
-    'CR then X': 'PROXY TCP4 192.0.2.1 198.51.100.2 1 2\rX',
-    'double space': 'PROXY TCP4  192.0.2.1 198.51.100.2 1 2\r\n',
-    'leading zero address': 'PROXY TCP4 01.2.3.4 198.51.100.2 1 2\r\n',
-    'leading zero port': 'PROXY TCP4 192.0.2.1 198.51.100.2 0443 2\r\n',
-    'port too large': 'PROXY TCP4 192.0.2.1 198.51.100.2 65536 2\r\n',
-    'six digit port': 'PROXY TCP4 192.0.2.1 198.51.100.2 100000 2\r\n',
-    'empty port': 'PROXY TCP4 192.0.2.1 198.51.100.2  2\r\n',
-    zone: 'PROXY TCP6 fe80::1%eth0 ::1 1 2\r\n',
-    'trailing space': 'PROXY TCP4 192.0.2.1 198.51.100.2 1 2 \r\n',
-    'too few fields': 'PROXY TCP4 192.0.2.1 198.51.100.2 1\r\n',
-    'too many fields': 'PROXY TCP4 192.0.2.1 198.51.100.2 1 2 3\r\n',
-    'lowercase protocol': 'PROXY tcp4 192.0.2.1 198.51.100.2 1 2\r\n',
-    'no CRLF in 108 bytes': 'PROXY UNKNOWN ' + 'x'.repeat(94),
-    'CRLF past 107': 'PROXY UNKNOWN ' + 'x'.repeat(92) + '\r\n',
-    'non-ASCII in address': 'PROXY TCP4 192.0.2.\xb9 198.51.100.2 1 2\r\n',
-    'tab after PROXY': 'PROXY\tTCP4 192.0.2.1 198.51.100.2 1 2\r\n',
-    'no space after PROXY': 'PROXYTCP4 192.0.2.1 198.51.100.2 1 2\r\n',
-    'two spaces after PROXY': 'PROXY  TCP4 192.0.2.1 198.51.100.2 1 2\r\n',
-  };
-  for (const [label, s] of Object.entries(cases)) malformed(s, label);
+  for (const [label, s] of Object.entries(MALFORMED_V1)) malformed(s, label);
 });
 
 test('port 0 is valid', () => {

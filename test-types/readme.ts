@@ -2,20 +2,23 @@
 // Each block sits in a function of its own, or in a namespace if it exports, between `// #region README: <its section>`
 // and `// #endregion`, as it is in the README but for its import statements, which are gathered here;
 // test/readme.test.ts checks that the two agree.
+import assert from 'node:assert/strict';
 import http, { createServer } from 'node:http';
-import type { Socket } from 'node:net';
+import net, { type Socket } from 'node:net';
+import { test } from 'node:test';
 import { NestFactory } from '@nestjs/core';
 import express from 'express';
 import Fastify from 'fastify';
 import next from 'next';
 import { headers } from 'next/headers';
-import { attach, proxy, proxyHeader } from '@kldzj/proxy-protocol';
-import type { ProtocolError, ProxyProtocolDropReason } from '@kldzj/proxy-protocol';
+import { attach, parse, proxy, proxyHeader } from '@kldzj/proxy-protocol';
+import type { ParseResult, ProtocolError, ProxyProtocolDropReason } from '@kldzj/proxy-protocol';
 
 // What the blocks take from the text around them.
 declare const server: http.Server;
-// The reader's own module, which the NestJS block imports from './app.module'.
+// The reader's own modules, './app.module' in the NestJS block and './relay.js' in the `parse(bytes)` test.
 declare class AppModule {}
+declare function encodeProxyHeader(source: { address: string; port: number }, destination: { address: string; port: number }): Buffer;
 
 export function quickStart(): void {
   // #region README: Quick start
@@ -91,6 +94,70 @@ export function headerExample(): void {
     const tls = proxyHeader(req.socket)?.tls;
     if (tls?.certVerified) res.end(`Hello, ${tls.commonName}\n`);
     else res.writeHead(403).end();
+  });
+  // #endregion
+}
+
+export function parseServerExample(): void {
+  // #region README: `parse(bytes)`
+  function readHeader(socket: Socket): Promise<ParseResult> {
+    return new Promise((resolve) => {
+      let bytes = Buffer.alloc(0);
+      let result = parse(bytes);
+      const done = () => {
+        socket.off('readable', onReadable).off('end', done).off('close', done).off('error', done);
+        resolve(result);
+      };
+      const onReadable = () => {
+        // only the end of the stream brings 'readable' with nothing buffered
+        if (socket.readableLength === 0) return done();
+        // reads while bytes are buffered, as Node.js emits no new 'readable' for them, and never past what parse() needs
+        while (result.kind === 'more' && socket.readableLength > 0) {
+          bytes = Buffer.concat([bytes, socket.read(Math.min(result.needed, socket.readableLength))]);
+          result = parse(bytes);
+        }
+        if (result.kind !== 'more') done();
+      };
+      socket.on('readable', onReadable).on('end', done).on('close', done).on('error', done);
+      if (socket.readableLength > 0) onReadable();
+      // a socket that has ended or closed emits none of these again
+      if (result.kind === 'more' && !socket.readable) done();
+    });
+  }
+
+  const server = net.createServer(async (socket) => {
+    socket.on('error', (error) => console.warn(error.message));
+    const deadline = setTimeout(() => socket.destroy(), 10_000);
+    const result = await readHeader(socket);
+    clearTimeout(deadline);
+    if (result.kind !== 'header') return socket.destroy();
+    const visitor = result.header.source;
+    if (visitor && 'address' in visitor) socket.write(`Your address is ${visitor.address}\n`);
+    socket.pipe(socket);
+  });
+  server.listen(8080);
+  // #endregion
+}
+
+export function parseTestExample(): void {
+  // #region README: `parse(bytes)`
+  test('encodeProxyHeader writes a v2 header for TCP over IPv4', () => {
+    const visitor = { address: '203.0.113.7', port: 51234 };
+    const relay = { address: '10.0.0.5', port: 443 };
+    const bytes = encodeProxyHeader(visitor, relay);
+    assert.deepEqual(parse(bytes), {
+      kind: 'header',
+      length: bytes.length,
+      header: {
+        version: 2,
+        command: 'proxy',
+        family: 'ipv4',
+        transport: 'tcp',
+        source: visitor,
+        destination: relay,
+        tlvs: [],
+      },
+    });
   });
   // #endregion
 }

@@ -33,7 +33,7 @@ bun add @kldzj/proxy-protocol@next
 - Node.js 22 or later.
 - No runtime dependencies.
 - For the types, TypeScript 5.2 or later and `@types/node` 22 or later. `Options`, `Range`, `ProxyHeader`, `Endpoint`,
-  `Tlv`, `ProtocolErrorCode` and `ProxyProtocolDropReason` are exported as types.
+  `Tlv`, `ParseResult`, `ProtocolErrorCode` and `ProxyProtocolDropReason` are exported as types.
 - `require('@kldzj/proxy-protocol')` and `import { attach } from '@kldzj/proxy-protocol'` both work. In an ES module,
   use named imports. Because the package is CommonJS, a default import is the whole module object.
 - Tested on Linux, macOS and Windows with Node.js 22, 24 and 26, and behind real HAProxy, nginx and Traefik.
@@ -317,6 +317,108 @@ with `transport: 'udp'`.
 
 Check `certVerified` rather than `verifyResult === 0`. Proxies don't agree on `verifyResult` when the visitor sent no
 certificate, and `certVerified` is only true when one was sent.
+
+### `parse(bytes)`
+
+`parse(bytes)` reads a PROXY header, v1 or v2, from bytes your code already has, such as a UDP datagram, a buffer
+another server read or a test fixture. The `kind` of its result says what the bytes start with.
+
+| `kind` | Fields | What it means |
+|---|---|---|
+| `header` | `header`, `length` | The bytes start with a complete header, `length` bytes long. `header` is what `proxyHeader()` returns for a connection that sends it. |
+| `more` | `needed` | The bytes may start a header, but there are too few of them to tell. |
+| `none` | | The bytes don't start with a PROXY header. |
+| `broken` | `code`, `message` | The bytes start a header that `attach()` would close the connection for. `code` is `'malformed'` or `'checksum'`, as in [Errors](#errors), and `message` says what's wrong. |
+
+`needed` is how many more bytes can follow without going past the end of the header. A reader that reads at most that
+many before it calls `parse()` again, with all the bytes so far, leaves the data after the header unread. The fields of
+a v1 line are checked once its CR LF arrives, so a line that is already invalid, such as `PROXY XYZ`, answers `more`
+until then.
+
+`readHeader` reads a socket this way, and the echo server below sends back what follows the header. It settles with
+`parse()`'s answer, or with `more` if the connection ends first.
+
+```ts
+import net, { type Socket } from 'node:net';
+import { parse, type ParseResult } from '@kldzj/proxy-protocol';
+
+function readHeader(socket: Socket): Promise<ParseResult> {
+  return new Promise((resolve) => {
+    let bytes = Buffer.alloc(0);
+    let result = parse(bytes);
+    const done = () => {
+      socket.off('readable', onReadable).off('end', done).off('close', done).off('error', done);
+      resolve(result);
+    };
+    const onReadable = () => {
+      // only the end of the stream brings 'readable' with nothing buffered
+      if (socket.readableLength === 0) return done();
+      // reads while bytes are buffered, as Node.js emits no new 'readable' for them, and never past what parse() needs
+      while (result.kind === 'more' && socket.readableLength > 0) {
+        bytes = Buffer.concat([bytes, socket.read(Math.min(result.needed, socket.readableLength))]);
+        result = parse(bytes);
+      }
+      if (result.kind !== 'more') done();
+    };
+    socket.on('readable', onReadable).on('end', done).on('close', done).on('error', done);
+    if (socket.readableLength > 0) onReadable();
+    // a socket that has ended or closed emits none of these again
+    if (result.kind === 'more' && !socket.readable) done();
+  });
+}
+
+const server = net.createServer(async (socket) => {
+  socket.on('error', (error) => console.warn(error.message));
+  const deadline = setTimeout(() => socket.destroy(), 10_000);
+  const result = await readHeader(socket);
+  clearTimeout(deadline);
+  if (result.kind !== 'header') return socket.destroy();
+  const visitor = result.header.source;
+  if (visitor && 'address' in visitor) socket.write(`Your address is ${visitor.address}\n`);
+  socket.pipe(socket);
+});
+server.listen(8080);
+```
+
+The server listens for `'error'` itself, since `readHeader` removes its listeners once it settles. It gives each
+connection 10 seconds from the moment it arrives to send its header, so a peer that sends a byte at a time can't stretch
+that limit. For `none` and `broken`, the bytes `readHeader` read are gone from the socket, which suits a server that
+requires the header. A server that also accepts connections without one can use `attach()` with `strict: false`.
+
+In a test, `parse()` can check what your own code writes, such as the header a TCP relay sends to its backend.
+
+```ts
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { parse } from '@kldzj/proxy-protocol';
+import { encodeProxyHeader } from './relay.js';
+
+test('encodeProxyHeader writes a v2 header for TCP over IPv4', () => {
+  const visitor = { address: '203.0.113.7', port: 51234 };
+  const relay = { address: '10.0.0.5', port: 443 };
+  const bytes = encodeProxyHeader(visitor, relay);
+  assert.deepEqual(parse(bytes), {
+    kind: 'header',
+    length: bytes.length,
+    header: {
+      version: 2,
+      command: 'proxy',
+      family: 'ipv4',
+      transport: 'tcp',
+      source: visitor,
+      destination: relay,
+      tlvs: [],
+    },
+  });
+});
+```
+
+`parse()` takes any `Uint8Array`, including a `Buffer`, and throws a `TypeError` only for an argument of another type,
+such as a string or an `ArrayBuffer`.
+
+`@kldzj/proxy-protocol/parse` exports `parse()` and the types `ParseResult`, `ProxyHeader`, `Endpoint` and `Tlv`. It
+loads only the parser, without `attach()`, for code that doesn't serve connections. Like the rest of the package,
+`parse()` needs Node.js 22 or later.
 
 ## Errors
 
@@ -680,9 +782,10 @@ property. `proxy` reads the options once, when it's called, and ignores later ch
 - A TLS server on a Unix socket or a named pipe needs Node.js 26.14 or later for its TLS sockets to get the header's
   addresses ([TLS servers on Node.js before 26.14](#tls-servers-on-nodejs-before-2614)).
 - Node.js 22 or later is required.
-- Only `@kldzj/proxy-protocol` and its `package.json` can be imported, plus `@kldzj/proxy-protocol/socket-properties`,
-  which types `clientAddress` and the other 1.x properties on sockets
-  ([The visitor's address](#the-visitors-address)).
+- Only `@kldzj/proxy-protocol`, its `package.json` and two subpaths can be imported.
+  `@kldzj/proxy-protocol/socket-properties` types `clientAddress` and the other 1.x properties on sockets
+  ([The visitor's address](#the-visitors-address)), and `@kldzj/proxy-protocol/parse` exports
+  [`parse(bytes)`](#parsebytes).
 
 ## History
 

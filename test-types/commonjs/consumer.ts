@@ -1,5 +1,6 @@
-// scripts/check-types-ts5.sh compiles this and socket-properties.ts as a CommonJS project without esModuleInterop and
-// skipLibCheck, so the package's .d.ts files must not need interop. Together they touch every exported .d.ts file.
+// scripts/check-types-ts5.sh compiles this, parse.ts and socket-properties.ts as a CommonJS project without
+// esModuleInterop and skipLibCheck, so the package's .d.ts files must not need interop. Together they touch every
+// exported .d.ts file.
 import * as http from 'node:http';
 import { attach, ProtocolError, proxy, proxyHeader, type Options, type ProxyHeader, type ProxyProtocolDropReason } from '@kldzj/proxy-protocol';
 

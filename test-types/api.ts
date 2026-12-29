@@ -2,7 +2,7 @@ import http from 'node:http';
 import http2 from 'node:http2';
 import net from 'node:net';
 import tls from 'node:tls';
-import proxyDefault, { attach, proxy, proxyHeader, type Endpoint, type Options, type ProxyHeader, type ProxyProtocolDropReason, type Range, type Tlv } from '@kldzj/proxy-protocol';
+import proxyDefault, { attach, parse, proxy, proxyHeader, type Endpoint, type Options, type ParseResult, type ProxyHeader, type ProxyProtocolDropReason, type Range, type Tlv } from '@kldzj/proxy-protocol';
 
 const server: http.Server = attach(http.createServer(), { from: '10.0.0.0/8' });
 const netServer: net.Server = attach(net.createServer(), { from: ['10.0.0.0/8', '::1'], strict: false, headerTimeout: 5000 });
@@ -63,3 +63,27 @@ proxy(http);
 
 const sameDefault: typeof proxy = proxyDefault;
 void sameDefault;
+
+declare const bytes: Uint8Array;
+const result: ParseResult = parse(bytes);
+// @ts-expect-error only a header result has a header
+void result.header;
+if (result.kind === 'header') {
+  const parsed: [ProxyHeader, number] = [result.header, result.length];
+  void parsed;
+}
+if (result.kind === 'more') {
+  const needed: number = result.needed;
+  // @ts-expect-error needed is a number
+  const notNeeded: string = result.needed;
+  void [needed, notNeeded];
+}
+if (result.kind === 'broken') {
+  const code: 'malformed' | 'checksum' = result.code;
+  const codes: (typeof result.code)[] = ['malformed', 'checksum'];
+  const message: string = result.message;
+  void [code, codes, message];
+}
+// @ts-expect-error parse takes bytes, not text
+parse('PROXY UNKNOWN\r\n');
+void parse(Buffer.alloc(0));

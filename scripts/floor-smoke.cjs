@@ -6,11 +6,19 @@ process.on('warning', (warning) => {
 
 const assert = require('node:assert/strict');
 const net = require('node:net');
-const { attach, proxy, proxyHeader, ProtocolError, default: wrapper } = require('@kldzj/proxy-protocol');
+const { attach, parse, proxy, proxyHeader, ProtocolError, default: wrapper } = require('@kldzj/proxy-protocol');
+const { parse: parseEntry } = require('@kldzj/proxy-protocol/parse');
 
 assert.equal(wrapper, proxy);
 assert.deepEqual(Object.keys(require('@kldzj/proxy-protocol/socket-properties')), []);
 assert.equal(typeof ProtocolError, 'function');
+
+const LINE = 'PROXY TCP4 203.0.113.7 198.51.100.9 51234 443\r\n';
+for (const read of [parse, parseEntry]) {
+  const result = read(Buffer.from(LINE, 'latin1'));
+  assert.equal(result.kind, 'header');
+  assert.equal(result.header.source.address, '203.0.113.7');
+}
 
 const seen = [];
 const server = attach(net.createServer(), { from: '127.0.0.1' });
@@ -20,7 +28,7 @@ server.on('connection', (socket) => {
 });
 server.listen(0, '127.0.0.1', () => {
   const client = net.connect(server.address().port, '127.0.0.1');
-  client.on('connect', () => client.write('PROXY TCP4 203.0.113.7 198.51.100.9 51234 443\r\n'));
+  client.on('connect', () => client.write(LINE));
   client.resume();
   client.on('close', () => {
     server.close();

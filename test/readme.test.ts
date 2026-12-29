@@ -1,34 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { test } from 'node:test';
+import { read, readmeBlocks } from './readme-blocks';
 
 // test-types/readme.ts compiles every TypeScript block of the README (pnpm test:types). These tests check that it holds
 // exactly those blocks, so that an edit to one of the two files can't leave the other behind.
-
-const root = join(__dirname, '../..');
-
-function read(file: string): string {
-  return readFileSync(join(root, file), 'utf8').replace(/\r\n/g, '\n');
-}
-
-/** An import statement, which may span lines, with the line break after it. */
-const IMPORT = /^import [^;]*;$\n?/gm;
-
-/**
- * The README's TypeScript blocks, in order: each one's section, its import statements, and the rest without its
- * leading blank lines.
- */
-function readmeBlocks(): { section: string; imports: string[]; code: string }[] {
-  const readme = read('README.md');
-  return [...readme.matchAll(/^```ts\n([\s\S]*?)^```$/gm)].map((match) => {
-    const headings = [...readme.slice(0, match.index).matchAll(/^#+ (.*)$/gm)];
-    const block = match[1]!.replace(/\n$/, '');
-    const rest = block.replace(IMPORT, '').split('\n');
-    while (rest[0] === '') rest.shift();
-    return { section: headings.at(-1)?.[1] ?? '', imports: block.match(IMPORT) ?? [], code: rest.join('\n') };
-  });
-}
 
 /** The blocks of test-types/readme.ts: the lines between `// #region README: …` and `// #endregion`, dedented. */
 function compiledBlocks(): { section: string; code: string }[] {
@@ -65,10 +40,61 @@ function importedNames(source: string): Map<string, string> {
   return names;
 }
 
-/** Whether `code`, without its line comments, uses `identifier` other than as a property name. */
+/**
+ * `code` without its comments and the text of its strings and template literals, keeping each `${…}` expression.
+ * Regular expression literals aren't recognised, and the README's blocks have none.
+ */
+function codeOnly(code: string): string {
+  let out = '';
+  let i = 0;
+  let depth = 0;
+  // the brace depth at each open `${`
+  const substitutions: number[] = [];
+  // reads template text up to its closing backtick or the next `${`
+  const templateText = () => {
+    while (i < code.length) {
+      const c = code[i++];
+      if (c === '\\') i++;
+      else if (c === '`') return;
+      else if (c === '$' && code[i] === '{') {
+        i++;
+        substitutions.push(depth);
+        return;
+      }
+    }
+  };
+  while (i < code.length) {
+    const c = code[i]!;
+    if (code.startsWith('//', i)) {
+      const end = code.indexOf('\n', i);
+      i = end === -1 ? code.length : end;
+    } else if (code.startsWith('/*', i)) {
+      const end = code.indexOf('*/', i + 2);
+      i = end === -1 ? code.length : end + 2;
+      out += ' ';
+    } else if (c === "'" || c === '"') {
+      for (i++; i < code.length && code[i] !== c && code[i] !== '\n'; i++) if (code[i] === '\\') i++;
+      i++;
+      out += ' ';
+    } else if (c === '`' || (c === '}' && substitutions.at(-1) === depth)) {
+      if (c === '}') substitutions.pop();
+      i++;
+      templateText();
+      out += ' ';
+    } else {
+      if (c === '{') depth++;
+      else if (c === '}') depth--;
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
+
+/** Whether `code` uses `identifier` other than as a property name, in a comment or as text in a string. */
 function uses(code: string, identifier: string): boolean {
   const escaped = identifier.replace(/\$/g, '\\$');
-  return new RegExp(`(?<![\\w$.])${escaped}(?![\\w$])`).test(code.replace(/\/\/.*$/gm, ''));
+  return new RegExp(`(?<![\\w$.])${escaped}(?![\\w$])`).test(codeOnly(code));
 }
 
 /** GitHub's anchor for a heading: lower case, without punctuation other than `-` and `_`, spaces as `-`. */
@@ -91,6 +117,13 @@ function anchors(markdown: string): Set<string> {
   }
   return out;
 }
+
+test("an identifier is used in code and in a template literal's ${…}, and not in comments or as text", () => {
+  const used = ["`it's ${proxy(x)}, isn't it`", '`${`${proxy}`}`', '`${ { a: proxy }.a }`', "f('a', proxy)", '`${a}` + proxy', "'//' + proxy"];
+  for (const code of used) assert.ok(uses(code, 'proxy'), code);
+  const unused = ["command: 'proxy'", '"proxy"', '`proxy ${a}`', '`${ {} } proxy`', "'it\\'s proxy'", '// proxy', '/* proxy */', 'x.proxy', 'proxyHeader'];
+  for (const code of unused) assert.ok(!uses(code, 'proxy'), code);
+});
 
 test('test-types/readme.ts holds every TypeScript block of the README, in order, as the README has it', () => {
   const expected = readmeBlocks();
@@ -135,13 +168,16 @@ test('every link to a section of the README, from the README or the newest CHANG
   const known = anchors(readme);
   const changelog = read('CHANGELOG.md');
   const newest = changelog.slice(changelog.indexOf('\n## ')).split(/\n(?=## )/)[1] ?? '';
-  const links = [
-    ...[...readme.matchAll(/\]\(#([^)]+)\)/g)].map(([, anchor]) => ({ anchor: anchor!, from: 'README.md' })),
-    ...[...newest.matchAll(/\]\(https:\/\/github\.com\/kldzj\/proxy-protocol#([^)]+)\)/g)].map(([, anchor]) => ({
-      anchor: anchor!,
-      from: 'CHANGELOG.md',
-    })),
-  ];
-  assert.ok(links.length > 0, 'no links to check');
-  for (const { anchor, from } of links) assert.ok(known.has(anchor), `${from} links to #${anchor}, which the README lacks`);
+  const version = /^## (\S+)/.exec(newest)?.[1];
+  assert.ok(version, "the newest CHANGELOG section's heading has no version");
+  const fromReadme = [...readme.matchAll(/\]\(#([^)]+)\)/g)].map(([, anchor]) => anchor!);
+  // links to the repository's front page, or to the README at a tag
+  const untagged = [...newest.matchAll(/\]\(https:\/\/github\.com\/kldzj\/proxy-protocol#([^)]+)\)/g)];
+  const tagged = [...newest.matchAll(/\]\(https:\/\/github\.com\/kldzj\/proxy-protocol\/blob\/([^/)]+)\/README\.md#([^)]+)\)/g)];
+  for (const [, tag] of tagged) assert.equal(tag, `v${version}`, `the newest CHANGELOG section, ${version}, links to the README at ${tag}`);
+  const fromChangelog = [...untagged.map(([, anchor]) => anchor!), ...tagged.map(([, , anchor]) => anchor!)];
+  assert.ok(fromReadme.length > 0, 'no links to check');
+  for (const anchor of fromReadme) assert.ok(known.has(anchor), `README.md links to #${anchor}, which the README lacks`);
+  for (const anchor of fromChangelog) assert.ok(known.has(anchor), `CHANGELOG.md links to #${anchor}, which the README lacks`);
+  assert.ok(fromChangelog.length > 0, `the newest CHANGELOG section links to no README section (link one at v${version})`);
 });

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { decide, TLV_MAX, V2_MAX } from '../src/parse';
+import { MALFORMED_V2, TLV_OVERRUNS } from './corpus';
 import { AWS_NLB_HEADER, HAPROXY_CRC_VERDICTS, ssl, v2 } from './encode';
 
 function broken(b: Uint8Array, code: 'malformed' | 'checksum', label: string) {
@@ -45,23 +46,11 @@ test('a corrupted body byte also fails the checksum', () => {
 });
 
 test('structure errors', () => {
-  const ok = { family: 'ipv4', transport: 'tcp', source: '192.0.2.1', destination: '192.0.2.2', sourcePort: 1, destinationPort: 2 } as const;
-  broken(v2({ ...ok, tlvs: [{ type: 0x03, value: new Uint8Array(3) }] }), 'malformed', 'crc length 3');
-  broken(v2({ ...ok, tlvs: [{ type: 0x03, value: new Uint8Array(5) }] }), 'malformed', 'crc length 5');
-  broken(v2({ ...ok, rawByte13: 0x11 }), 'malformed', 'version 1');
-  broken(v2({ ...ok, rawByte13: 0x22 }), 'malformed', 'command 2');
-  broken(v2({ ...ok, rawByte14: 0x41 }), 'malformed', 'family 4');
-  broken(v2({ ...ok, rawByte14: 0x13 }), 'malformed', 'transport 3');
-  broken(v2({ ...ok, lengthOverride: 8 }).subarray(0, 24), 'malformed', 'length 8 for inet');
+  for (const [label, bytes] of Object.entries(MALFORMED_V2)) if (!Object.hasOwn(TLV_OVERRUNS, label)) broken(bytes, 'malformed', label);
 });
 
 test('a TLV that runs past the declared end', () => {
-  const b = v2({ family: 'unspec', transport: 'unspec', tlvs: [{ type: 0x01, value: Buffer.from('h2') }] });
-  b.writeUInt16BE(4, 14);
-  broken(b.subarray(0, 20), 'malformed', 'value too long');
-  const c = v2({ family: 'unspec', transport: 'unspec', tlvs: [{ type: 0x01, value: Buffer.from('h2') }] });
-  c.writeUInt16BE(2, 14);
-  broken(c.subarray(0, 18), 'malformed', 'truncated TLV header');
+  for (const [label, bytes] of Object.entries(TLV_OVERRUNS)) broken(bytes, 'malformed', label);
 });
 
 test('too long is decided at 16 bytes, naming the limit', () => {

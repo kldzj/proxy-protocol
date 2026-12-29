@@ -5,6 +5,7 @@ import net from 'node:net';
 import { test } from 'node:test';
 import { attach, type ProxyProtocolDropReason } from '../src/attach';
 import { ProtocolError } from '../src/errors';
+import { badCrc, HAPROXY_CHECKS } from './corpus';
 import { v2 } from './encode';
 import {
   type Client,
@@ -38,12 +39,6 @@ const KINDS: Kind[] = ['net', 'http'];
 const PAYLOAD = Buffer.from('payload \x00\xff\r\n after the header', 'latin1');
 const GET = Buffer.from('GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n', 'latin1');
 
-function badCrc(): Buffer {
-  const header = v2({ command: 'proxy', family: 'ipv4', transport: 'tcp', source: VISITOR.address, destination: '198.51.100.9', sourcePort: VISITOR.port, destinationPort: 443, crc: true });
-  header[16]! ^= 1;
-  return header;
-}
-
 /** Waits for the connection to be closed with exactly one error, and checks what every error must carry. */
 async function rejected(s: Served, client: Client, code: string): Promise<ProtocolError> {
   await client.closed;
@@ -73,14 +68,6 @@ async function dropped(s: Served, client: Client, reason: ProxyProtocolDropReaso
     [{ reason, destroyed: true, remoteAddress: HOST }],
   );
 }
-
-// HAProxy 3.4's TCP health checks with send-proxy, send-proxy-v2, and send-proxy-v2 with proxy-v2-options (CRC32C and an
-// empty SSL TLV), captured by scripts/verify-proxies.sh. Each sends its header and resets the connection at once.
-const HAPROXY_CHECKS = [
-  Buffer.from('PROXY TCP4 10.231.40.21 10.231.40.10 44926 7001\r\n', 'latin1'),
-  Buffer.from('0d0a0d0a000d0a515549540a20000000', 'hex'),
-  Buffer.from('0d0a0d0a000d0a515549540a2000000f030004889da1df2000050000000000', 'hex'),
-];
 
 const RESET_AFTER_SENDING = `
 const net = require('node:net');

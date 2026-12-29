@@ -43,7 +43,7 @@ jobs:
           package-manager-cache: false # no dependency cache for a build that ships
       - name: Check the tag and the CHANGELOG
         id: release
-        uses: kldzj/prepare-npm-release@4f0c2b72d924a1e59326773cba361eb6a4d60daf
+        uses: kldzj/prepare-npm-release@cb5fb255474387745434fcfdade8864fab51e6c4
       - name: Install
         run: pnpm install --frozen-lockfile --ignore-scripts # no dependency needs its install scripts
       - name: Build

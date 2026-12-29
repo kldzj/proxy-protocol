@@ -7,6 +7,18 @@ All notable changes to this package are documented here. The format follows
 Versions up to 1.0.1 have no changelog. The [git tags](https://github.com/kldzj/proxy-protocol/tags) show what
 they contain.
 
+## 2.0.0-rc.3 — 2026-12-29
+
+### Added
+
+- `parse(bytes)`, which reads a PROXY header, v1 or v2, from bytes your code already has, such as a UDP datagram or a
+  test fixture. It returns the header and how many bytes it took, or says that more bytes are needed, that the bytes
+  don't start a header or why the header is broken. `parse` and its result type, `ParseResult`, are exported from
+  `@kldzj/proxy-protocol`.
+  [`parse(bytes)`](https://github.com/kldzj/proxy-protocol/blob/v2.0.0-rc.3/README.md#parsebytes)
+- `@kldzj/proxy-protocol/parse`, an import that loads only the parser, without `attach()`. It exports `parse()` and the
+  types `ParseResult`, `ProxyHeader`, `Endpoint` and `Tlv`.
+
 ## 2.0.0-rc.2 — 2026-12-17
 
 ### Fixed
